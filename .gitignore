@@ -1,0 +1,20 @@
+# Credentials & secrets (NEVER commit)
+github.txt
+*cred*.txt
+.env
+.env.*
+*.pem
+*.key
+
+# Foundry build artifacts, caches & broadcast logs
+contracts/out/
+contracts/cache/
+contracts/broadcast/
+
+# Compiled Go binaries
+vpn-go/bin/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp

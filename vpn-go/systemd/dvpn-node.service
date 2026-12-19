@@ -1,0 +1,27 @@
+[Unit]
+Description=Avalanche L1 dVPN Node Daemon (WireGuard + Hybrid ML-KEM-768 PSK)
+After=network-online.target wg-quick@wg0.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/local/bin/dvpn-node \
+  --listen :8443 \
+  --chain-id 42661 \
+  --role EXIT \
+  --country SG \
+  --asn 13335 \
+  --wg-iface wg0 \
+  --wg-endpoint REPLACE_WITH_PUBLIC_IP:51820 \
+  --mock-wg=false \
+  --settlement REPLACE_WITH_SETTLEMENT_ADDR \
+  --operator REPLACE_WITH_OPERATOR_ADDR \
+  --usdc REPLACE_WITH_ICTT_USDC_ADDR
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=false
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
