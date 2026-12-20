@@ -1,0 +1,182 @@
+use clap::Parser;
+use num_bigint::BigUint;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use dvpn_node::{Config, Server, TokenRate};
+use dvpn_pqc::NodeIdentity;
+use dvpn_voucher::{NATIVE_DVPN_ADDRESS, format_address, parse_address_hex};
+use dvpn_wireguard::{Backend, CliExecBackend, MockBackend, generate_keypair};
+
+#[derive(Parser, Debug)]
+#[command(name = "dvpn-node", about = "Avalanche L1 dVPN Node Daemon")]
+struct Args {
+    /// Control-plane HTTP listen address
+    #[arg(long, default_value = ":8443")]
+    listen: String,
+    /// Avalanche L1 chain ID
+    #[arg(long, default_value_t = 42661)]
+    chain_id: u64,
+    /// Settlement.sol address
+    #[arg(long, default_value = "0x0000000000000000000000000000000000000001")]
+    settlement: String,
+    /// Provider operator EVM address
+    #[arg(long, default_value = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8")]
+    operator: String,
+    /// ICTT USDC ERC-20 address on L1
+    #[arg(long, default_value = "0x5FbDB2315678afecb367f032d93F642f64180aa3")]
+    usdc: String,
+    /// Node role: ENTRY, MIDDLE, EXIT, ALL
+    #[arg(long, default_value = "EXIT")]
+    role: String,
+    /// ISO-3166 alpha-2 country code
+    #[arg(long, default_value = "SG")]
+    country: String,
+    /// Autonomous System Number
+    #[arg(long, default_value_t = 13335)]
+    asn: u32,
+    /// WireGuard network interface
+    #[arg(long, default_value = "wg0")]
+    wg_iface: String,
+    /// Public WireGuard UDP endpoint
+    #[arg(long, default_value = "127.0.0.1:51820")]
+    wg_endpoint: String,
+    /// Use in-memory WireGuard backend (set false on Linux root VPS)
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", default_value_t = true, action = clap::ArgAction::Set)]
+    mock_wg: bool,
+    /// Print egress anti-abuse nftables rules and exit
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", default_value_t = false, action = clap::ArgAction::Set)]
+    print_nftables: bool,
+}
+
+#[tokio::main]
+async fn main() {
+    let args = Args::parse();
+
+    if args.print_nftables {
+        print!(
+            "{}",
+            dvpn_firewall::render_exit_nftables(&args.wg_iface, "eth0", "10.66.0.0/16")
+        );
+        return;
+    }
+
+    let settlement_addr = match parse_address_hex(&args.settlement) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("invalid --settlement: {e}");
+            std::process::exit(1);
+        }
+    };
+    let operator_addr = match parse_address_hex(&args.operator) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("invalid --operator: {e}");
+            std::process::exit(1);
+        }
+    };
+    let usdc_addr = match parse_address_hex(&args.usdc) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("invalid --usdc: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let id = match NodeIdentity::generate() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("generate ML-DSA-65 identity: {e}");
+            std::process::exit(1);
+        }
+    };
+    let (_, wg_pub) = match generate_keypair() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("generate WireGuard keypair: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let backend: Arc<dyn Backend> = if args.mock_wg {
+        Arc::new(MockBackend::new())
+    } else {
+        Arc::new(CliExecBackend::new())
+    };
+
+    let mut rates = BTreeMap::new();
+    rates.insert(
+        NATIVE_DVPN_ADDRESS,
+        TokenRate {
+            symbol: "DVPN".to_string(),
+            token_address: format_address(&NATIVE_DVPN_ADDRESS),
+            decimals: 18,
+            price_per_gb: BigUint::from(50_000_000_000_000_000u64), // 0.05 DVPN / GiB
+            min_escrow: BigUint::from(100_000_000_000_000_000u64),
+        },
+    );
+    rates.insert(
+        usdc_addr,
+        TokenRate {
+            symbol: "USDC".to_string(),
+            token_address: format_address(&usdc_addr),
+            decimals: 6,
+            price_per_gb: BigUint::from(100_000u64), // $0.10 USDC / GiB
+            min_escrow: BigUint::from(250_000u64),   // $0.25 USDC min
+        },
+    );
+
+    let srv = Server::new(
+        Config {
+            chain_id: args.chain_id,
+            settlement_addr,
+            operator_addr,
+            role: args.role.clone(),
+            country_code: args.country.clone(),
+            asn: args.asn,
+            wg_iface: args.wg_iface.clone(),
+            wg_endpoint: args.wg_endpoint.clone(),
+            wg_pub_key: wg_pub,
+            dns: String::new(),
+            rates,
+            allow_tolerance_b: 0,
+        },
+        id,
+        backend,
+    );
+
+    let id_hash = srv.identity().identity_hash();
+    eprintln!(
+        "avax-l1-dvpn node starting on {} (role={} country={} asn={} mockWG={})",
+        args.listen, args.role, args.country, args.asn, args.mock_wg
+    );
+    eprintln!(
+        "operator={} pqSuite={} pqIdentityHash=0x{}",
+        format_address(&operator_addr),
+        dvpn_pqc::SUITE_HYBRID_X25519_MLKEM768,
+        hex::encode(id_hash)
+    );
+    eprintln!(
+        "payment rails enabled: DVPN (native) + USDC ({})",
+        format_address(&usdc_addr)
+    );
+
+    let listen = if let Some(port) = args.listen.strip_prefix(':') {
+        format!("0.0.0.0:{port}")
+    } else {
+        args.listen.clone()
+    };
+    let listener = match tokio::net::TcpListener::bind(&listen).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("server error: {e}");
+            std::process::exit(1);
+        }
+    };
+    let srv = Arc::new(srv);
+    let app = srv.handler();
+    if let Err(e) = axum::serve(listener, app).await {
+        eprintln!("server error: {e}");
+        std::process::exit(1);
+    }
+}

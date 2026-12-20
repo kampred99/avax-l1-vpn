@@ -1,0 +1,32 @@
+[package]
+name = "dvpn-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "dvpn_client"
+path = "src/lib.rs"
+
+[[bin]]
+name = "dvpn-client"
+path = "src/bin/dvpn-client.rs"
+
+[dependencies]
+clap.workspace = true
+dvpn-chain = { path = "../dvpn-chain" }
+dvpn-node = { path = "../dvpn-node" }
+dvpn-pqc = { path = "../dvpn-pqc" }
+dvpn-voucher = { path = "../dvpn-voucher" }
+dvpn-wireguard = { path = "../dvpn-wireguard" }
+hex.workspace = true
+k256.workspace = true
+num-bigint.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+dvpn-firewall = { path = "../dvpn-firewall" }

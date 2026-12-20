@@ -11,8 +11,8 @@ contracts/out/
 contracts/cache/
 contracts/broadcast/
 
-# Compiled Go binaries
-vpn-go/bin/
+# Rust build artifacts
+vpn-rs/target/
 
 # OS & editor files
 .DS_Store

@@ -1,6 +1,6 @@
 # Arsitektur & Spesifikasi Teknis — Avalanche L1 dVPN
 
-**Versi:** `v0.2.0-arch` · **Status:** `PROPOSED` (Belum di-deploy, belum diaudit)
+**Versi:** `v0.4.0-arch` · **Status:** `PROPOSED` (Belum di-deploy, belum diaudit)
 
 Dokumen ini merupakan cetak biru teknis untuk membangun jaringan **Decentralized VPN (dVPN)** berbasis **Avalanche L1 (Subnet-EVM, ACP-77/ACP-99)** menggunakan ekosistem **AvaCloud / Avalanche SDK**, kontrak *batch settlement* siap **Post-Quantum Smart Account (ERC-1271 / Quill)**, serta data plane **WireGuard + Hybrid Post-Quantum PSK** yang berkembang bertahap dari **1-hop → 2-hop → 3-hop**.
 
@@ -320,19 +320,18 @@ avax-l1-vpn/
 │   └── test/
 │       ├── EscrowInvariant.t.sol    # Fuzz/invariant konservasi dana & non-pausable refund
 │       └── BatchSettlement.t.sol    # Idempotency, dispute window, multi-hop cap
-├── node-daemon/                     # Go / Rust / TypeScript daemon untuk VPS Operator
-│   ├── src/
-│   │   ├── chain/                   # @avalanche-sdk/client listener & batch settler
-│   │   ├── wireguard/               # Wrapper `wg set` (peer + rotating PQ PSK) & metering
-│   │   ├── pqc/                     # Hybrid X25519 + ML-KEM-768 & ML-DSA-65 handshake (Phase 2)
-│   │   ├── firewall/                # Egress anti-abuse rules (nftables/iptables)
-│   │   └── api/                     # HTTPS control plane /v1/session/*
-│   └── systemd/dvpn-node.service
-└── client-cli/                      # Client CLI (Phase 1) -> Desktop GUI (Phase 3)
-    └── src/
-        ├── discover/                # Query node & diversity filter via ChainKit
-        ├── session/                 # Lock escrow, nested WG setup, auto-sign voucher
-        └── wallet/                  # Labeling jujur: CLASSICAL / HYBRID / PQ SMART ACCOUNT
+└── vpn-rs/                          # Rust workspace: node daemon + client library/CLI
+    ├── crates/
+    │   ├── dvpn-pqc/                # Hybrid X25519 + ML-KEM-768 & ML-DSA-65 handshake + HKDF PSK
+    │   ├── dvpn-voucher/            # EIP-712 voucher digest, low-S sign/recover, control auth
+    │   ├── dvpn-wireguard/          # Wrapper `wg set`/`wg show dump`, mock backend, config render
+    │   ├── dvpn-chain/              # JSON-RPC client, wallet-tier inspection, on-chain verify
+    │   ├── dvpn-firewall/           # Egress anti-abuse rules (nftables)
+    │   ├── dvpn-node/               # Axum control plane /v1/session/* + `dvpn-node` binary
+    │   └── dvpn-client/             # Discover, nested WG session, auto-sign voucher + CLI
+    └── Cargo.toml
+├── systemd/dvpn-node.service        # VPS operator unit
+└── (client Desktop GUI / Mobile direncanakan Phase 3 di atas `dvpn-client` crate)
 ```
 
 ---
@@ -372,5 +371,5 @@ avax-l1-vpn/
 ## 11. Keputusan Desain yang Sudah Dikunci (`v0.3.0`)
 
 1. **Mata Uang Pembayaran Sesi (Dual-Rail):** mendukung **keduanya** — native coin **`DVPN`** (`address(0)`, 18 desimal) **dan** stablecoin **`USDC`** (ERC-20 via bridge ICTT, 6 desimal). `EscrowVault`, `Vouchers`, `Settlement`, dan `RewardsDistributor` memisahkan saldo & invarian konservasi per alamat token.
-2. **Bahasa `node-daemon` & `client-cli`:** dibangun dalam **Go** (`vpn-go/`) memanfaatkan `crypto/mlkem` (ML-KEM-768 FIPS 203 stdlib), `cloudflare/circl` (ML-DSA-65 FIPS 204), `go-ethereum` (EIP-712 & JSON-RPC), serta integrasi langsung Linux WireGuard (`wg`).
-3. **Target Implementasi Penuh:** seluruh fondasi dibangun sekaligus — konfigurasi Avalanche L1 (`chain/`), kontrak Foundry lengkap dengan unit & invariant tests (`contracts/`), serta daemon node + client CLI Go lengkap dengan test E2E (`vpn-go/`).
+2. **Bahasa `node-daemon` & `client-cli`:** dibangun dalam **Rust** (`vpn-rs/`, workspace 7 crate) memanfaatkan RustCrypto `ml-kem` (ML-KEM-768 FIPS 203), RustCrypto `ml-dsa` (ML-DSA-65 FIPS 204), `x25519-dalek` + `hkdf`, `k256` + `sha3` (EIP-712 low-S), `num-bigint`, `axum`/`tokio` untuk control plane, `reqwest` untuk JSON-RPC/HTTP, serta integrasi langsung Linux WireGuard (`wg`). Implementasi Go sebelumnya (`vpn-go/`, commit `262abd2`) digantikan setelah port dengan format wire/DTO/EIP-712 yang kompatibel byte-for-byte dan uji interoperabilitas lintas bahasa.
+3. **Target Implementasi Penuh:** seluruh fondasi dibangun sekaligus — konfigurasi Avalanche L1 (`chain/`), kontrak Foundry lengkap dengan unit & invariant tests (`contracts/`), serta daemon node + client CLI Rust lengkap dengan unit & test E2E (`vpn-rs/`).

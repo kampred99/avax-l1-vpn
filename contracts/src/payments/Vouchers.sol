@@ -4,7 +4,7 @@ pragma solidity ^0.8.24;
 /**
  * @title Vouchers
  * @notice Canonical EIP-712 typed-data digest builder for off-chain VPN bandwidth vouchers.
- *         Shared byte-for-byte with vpn-go/pkg/voucher so Go client/node signatures verify
+ *         Shared byte-for-byte with vpn-rs/crates/dvpn-voucher so client/node signatures verify
  *         deterministically on-chain for both native DVPN (address(0)) and ERC-20 USDC.
  */
 library Vouchers {

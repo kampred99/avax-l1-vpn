@@ -1,0 +1,18 @@
+# vpn-rs — Rust workspace for Avalanche L1 dVPN node & client
+
+```bash
+cargo test --workspace
+cargo build --release -p dvpn-node -p dvpn-client
+```
+
+| Crate | Purpose |
+|---|---|
+| `dvpn-pqc` | Hybrid X25519 + ML-KEM-768 PSK handshake, ML-DSA-65 node identity, transcript/ HKDF derivation |
+| `dvpn-voucher` | EIP-712 `VoucherClaim` digest, low-S secp256k1 signing/recovery, control-action auth |
+| `dvpn-wireguard` | Kernel `wg` CLI backend, in-memory mock backend, `wg show dump` parsing, wg-quick config rendering |
+| `dvpn-chain` | Avalanche L1 JSON-RPC client, honest wallet tier inspection, on-chain signature/domain checks |
+| `dvpn-firewall` | Exit-node egress anti-abuse nftables ruleset generator |
+| `dvpn-node` | Axum control-plane daemon + pure library (`Server`, DTOs, voucher codec) |
+| `dvpn-client` | 1/2/3-hop circuit client library + `dvpn-client` CLI |
+
+Tests: unit tests per crate, E2E tests in `crates/dvpn-client/tests/e2e.rs` (2-hop USDC hybrid PQ session, rekey, metering, batch queue, security regressions, optional live-Anvil EIP-712 cross-check via `ANVIL_RPC_URL`, `SETTLEMENT_ADDR`, `ADAPTER_ADDR`, `USDC_ADDR`).

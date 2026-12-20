@@ -1,0 +1,13 @@
+[package]
+name = "dvpn-chain"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dvpn-voucher = { path = "../dvpn-voucher" }
+hex.workspace = true
+num-bigint.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,407 @@
+//! Orchestrates 1-hop, 2-hop, and 3-hop Avalanche L1 dVPN sessions:
+//! - Node discovery & diversity checks
+//! - Hybrid X25519 + ML-KEM-768 + ML-DSA-65 PSK establishment & rekeying
+//! - Nested WireGuard profile rendering (1/2/3-hop)
+//! - Dual-rail (DVPN + USDC) EIP-712 rolling voucher signing
+
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::time::Duration;
+
+use k256::ecdsa::SigningKey;
+use num_bigint::BigUint;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use dvpn_node::{
+    ConnectRequest, ConnectResponse, DisconnectRequest, DisconnectResponse, NodeInfoResponse,
+    RekeyRequest, RekeyResponse, UsageRequest, UsageResponse, VoucherJson, encode_voucher_json,
+};
+use dvpn_voucher::Claim;
+use dvpn_wireguard::HopConfig;
+
+#[derive(Debug, Clone)]
+pub struct HopTarget {
+    pub control_url: String,
+    pub expected_identity_hash: Option<[u8; 32]>,
+    pub hop_max_amount: BigUint,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveHop {
+    pub target: HopTarget,
+    pub info: NodeInfoResponse,
+    pub provider_addr: [u8; 20],
+    pub client_wg_priv: String,
+    pub client_wg_pub: String,
+    pub server_wg_pub: String,
+    pub assigned_ip: String,
+    pub psk: [u8; 32],
+    pub rekey_epoch: u64,
+    pub last_nonce: u64,
+    pub wg_config_text: String,
+}
+
+pub struct Session {
+    pub chain_id: u64,
+    pub settlement_addr: [u8; 20],
+    pub session_id: [u8; 32],
+    pub session_id_hex: String,
+    pub token_addr: [u8; 20],
+    pub signer_priv: SigningKey,
+    pub signer_addr: [u8; 20],
+    pub pq_required: bool,
+    pub hops: Vec<ActiveHop>,
+    pub http_client: reqwest::Client,
+}
+
+pub async fn fetch_node_info(
+    http_client: &reqwest::Client,
+    control_url: &str,
+) -> Result<NodeInfoResponse, String> {
+    let url = format!("{}/v1/info", control_url.trim_end_matches('/'));
+    let resp = http_client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = resp.status();
+    let body = resp.bytes().await.map_err(|e| e.to_string())?;
+    if status != reqwest::StatusCode::OK {
+        return Err(format!(
+            "node info HTTP {}: {}",
+            status.as_u16(),
+            String::from_utf8_lossy(&body).trim()
+        ));
+    }
+    serde_json::from_slice(&body).map_err(|e| e.to_string())
+}
+
+/// Establishes a 1-hop, 2-hop, or 3-hop circuit with Hybrid X25519 + ML-KEM-768 PSK
+/// authenticated by each node's ML-DSA-65 identity key.
+pub async fn connect_circuit(
+    chain_id: u64,
+    settlement_addr: [u8; 20],
+    session_id: [u8; 32],
+    token_addr: [u8; 20],
+    signer_priv: &SigningKey,
+    targets: Vec<HopTarget>,
+    pq_required: bool,
+) -> Result<Session, String> {
+    if targets.is_empty() || targets.len() > 3 {
+        return Err("client: hop count must be 1, 2, or 3".to_string());
+    }
+
+    let http_client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let signer_addr = dvpn_voucher::pub_key_to_address(signer_priv.verifying_key());
+    let sid_hex = format!("0x{}", hex::encode(session_id));
+
+    let mut sess = Session {
+        chain_id,
+        settlement_addr,
+        session_id,
+        session_id_hex: sid_hex.clone(),
+        token_addr,
+        signer_priv: signer_priv.clone(),
+        signer_addr,
+        pq_required,
+        hops: Vec::with_capacity(targets.len()),
+        http_client,
+    };
+
+    // Enforce ASN diversity across hops when multiple hops are used.
+    let mut seen_asn: HashMap<u32, String> = HashMap::new();
+    let mut infos: Vec<NodeInfoResponse> = Vec::with_capacity(targets.len());
+    for (i, t) in targets.iter().enumerate() {
+        let info = fetch_node_info(&sess.http_client, &t.control_url)
+            .await
+            .map_err(|e| format!("hop {i} info: {e}"))?;
+        if info.asn != 0 {
+            if let Some(prev_op) = seen_asn.get(&info.asn) {
+                return Err(format!(
+                    "diversity check failed: hop {i} ({}) shares ASN {} with {prev_op}",
+                    info.operator, info.asn
+                ));
+            }
+        }
+        seen_asn.insert(info.asn, info.operator.clone());
+        infos.push(info);
+    }
+
+    for (i, t) in targets.iter().enumerate() {
+        let info = &infos[i];
+        let prov_addr = dvpn_voucher::parse_address_hex(&info.operator)
+            .map_err(|e| format!("hop {i} operator addr: {e}"))?;
+        let (wg_priv, wg_pub) = dvpn_wireguard::generate_keypair()?;
+        let (ephem, ch) = dvpn_pqc::new_client_hello(&sid_hex, 1).map_err(|e| e.to_string())?;
+        let auth_sig = dvpn_voucher::sign_control_action(
+            &sess.signer_priv,
+            "connect",
+            &sid_hex,
+            ch.rekey_epoch,
+            &wg_pub,
+        )
+        .map_err(|e| format!("hop {i} sign connect auth: {e}"))?;
+
+        let mut c_resp: ConnectResponse = post_json(
+            &sess.http_client,
+            &format!("{}/v1/session/connect", t.control_url.trim_end_matches('/')),
+            &ConnectRequest {
+                session_id: sid_hex.clone(),
+                token_address: dvpn_voucher::format_address(&token_addr),
+                session_signer: dvpn_voucher::format_address(&signer_addr),
+                hop_max_amount: t.hop_max_amount.to_string(),
+                client_wg_pub: wg_pub.clone(),
+                auth_sig_hex: format!("0x{}", hex::encode(&auth_sig)),
+                client_hello: Some(ch.clone()),
+            },
+        )
+        .await
+        .map_err(|e| format!("hop {i} connect: {e}"))?;
+
+        let server_hello = c_resp
+            .server_hello
+            .take()
+            .ok_or_else(|| format!("hop {i} hybrid PQ verify: missing server_hello"))?;
+        let psk = dvpn_pqc::complete_hybrid(
+            &ephem,
+            &ch,
+            &server_hello,
+            t.expected_identity_hash.as_ref(),
+            pq_required,
+        )
+        .map_err(|e| format!("hop {i} hybrid PQ verify: {e}"))?;
+
+        // Render WireGuard profile: outer hops route only the next hop endpoint IP;
+        // the innermost (EXIT) hop routes full internet traffic with nested MTU offset.
+        let mut allowed_ips = if c_resp.assigned_ip.contains(':') {
+            "0.0.0.0/0, ::/0".to_string()
+        } else {
+            "0.0.0.0/0".to_string()
+        };
+        let mut dns = c_resp.dns.clone();
+        if i < targets.len() - 1 {
+            if let Some((next_host, _)) = split_host_port(&infos[i + 1].wg_endpoint) {
+                if next_host.parse::<IpAddr>().is_ok() {
+                    allowed_ips = format!("{next_host}/32");
+                    dns = String::new();
+                }
+            }
+        }
+        let mtu = 1420 - (i as i32 * 80);
+
+        let cfg_text = dvpn_wireguard::render_client_config(&HopConfig {
+            role: info.role.clone(),
+            client_priv_key: wg_priv.clone(),
+            assigned_ip: c_resp.assigned_ip.clone(),
+            dns,
+            server_pub_key: c_resp.server_wg_pub.clone(),
+            preshared_key: dvpn_pqc::format_wireguard_psk(&psk),
+            endpoint: c_resp.wg_endpoint.clone(),
+            allowed_ips,
+            mtu,
+        });
+
+        sess.hops.push(ActiveHop {
+            target: t.clone(),
+            info: info.clone(),
+            provider_addr: prov_addr,
+            client_wg_priv: wg_priv,
+            client_wg_pub: wg_pub,
+            server_wg_pub: c_resp.server_wg_pub,
+            assigned_ip: c_resp.assigned_ip,
+            psk,
+            rekey_epoch: 1,
+            last_nonce: 0,
+            wg_config_text: cfg_text,
+        });
+    }
+    Ok(sess)
+}
+
+impl Session {
+    /// Rotates the WireGuard PQ PSK for a specific hop using a fresh X25519 + ML-KEM-768 exchange.
+    pub async fn rekey_hop(&mut self, hop_idx: usize) -> Result<[u8; 32], String> {
+        if hop_idx >= self.hops.len() {
+            return Err("client: invalid hop index".to_string());
+        }
+        let (control_url, expected_hash, next_epoch, client_wg_pub) = {
+            let h = &self.hops[hop_idx];
+            (
+                h.target.control_url.clone(),
+                h.target.expected_identity_hash,
+                h.rekey_epoch + 1,
+                h.client_wg_pub.clone(),
+            )
+        };
+        let (ephem, ch) = dvpn_pqc::new_client_hello(&self.session_id_hex, next_epoch)
+            .map_err(|e| e.to_string())?;
+        let auth_sig = dvpn_voucher::sign_control_action(
+            &self.signer_priv,
+            "rekey",
+            &self.session_id_hex,
+            next_epoch,
+            &client_wg_pub,
+        )?;
+
+        let mut resp: RekeyResponse = post_json(
+            &self.http_client,
+            &format!("{}/v1/session/rekey", control_url.trim_end_matches('/')),
+            &RekeyRequest {
+                session_id: self.session_id_hex.clone(),
+                auth_sig_hex: format!("0x{}", hex::encode(&auth_sig)),
+                client_hello: Some(ch.clone()),
+            },
+        )
+        .await?;
+        let server_hello = resp
+            .server_hello
+            .take()
+            .ok_or_else(|| "client: missing rekey server_hello".to_string())?;
+        let new_psk = dvpn_pqc::complete_hybrid(
+            &ephem,
+            &ch,
+            &server_hello,
+            expected_hash.as_ref(),
+            self.pq_required,
+        )
+        .map_err(|e| e.to_string())?;
+        let h = &mut self.hops[hop_idx];
+        h.psk = new_psk;
+        h.rekey_epoch = next_epoch;
+        Ok(new_psk)
+    }
+
+    /// Signs and submits a cumulative EIP-712 VoucherClaim to a specific hop.
+    pub async fn send_signed_usage(
+        &mut self,
+        hop_idx: usize,
+        bytes_used: u64,
+        cumulative_amount: &BigUint,
+        expiry: u64,
+    ) -> Result<(UsageResponse, Claim), String> {
+        if hop_idx >= self.hops.len() {
+            return Err("client: invalid hop index".to_string());
+        }
+        let (control_url, provider_addr, nonce) = {
+            let h = &mut self.hops[hop_idx];
+            h.last_nonce += 1;
+            (h.target.control_url.clone(), h.provider_addr, h.last_nonce)
+        };
+        let mut c = Claim {
+            session_id: self.session_id,
+            provider: provider_addr,
+            token: self.token_addr,
+            nonce,
+            bytes_used,
+            cumulative_amount: cumulative_amount.clone(),
+            expiry,
+            pricing_version: 1,
+            signature: Vec::new(),
+        };
+        dvpn_voucher::sign(
+            &self.signer_priv,
+            self.chain_id,
+            self.settlement_addr,
+            &mut c,
+        )?;
+        let resp: UsageResponse = post_json(
+            &self.http_client,
+            &format!("{}/v1/session/usage", control_url.trim_end_matches('/')),
+            &UsageRequest {
+                voucher: encode_voucher_json(&c),
+            },
+        )
+        .await?;
+        Ok((resp, c))
+    }
+
+    /// Cleanly tears down a hop with a final signed voucher so the node can queue batch settlement.
+    pub async fn disconnect_hop(
+        &mut self,
+        hop_idx: usize,
+        final_bytes: u64,
+        final_amount: &BigUint,
+        expiry: u64,
+    ) -> Result<(DisconnectResponse, Claim), String> {
+        if hop_idx >= self.hops.len() {
+            return Err("client: invalid hop index".to_string());
+        }
+        let (control_url, provider_addr, nonce) = {
+            let h = &mut self.hops[hop_idx];
+            h.last_nonce += 1;
+            (h.target.control_url.clone(), h.provider_addr, h.last_nonce)
+        };
+        let mut c = Claim {
+            session_id: self.session_id,
+            provider: provider_addr,
+            token: self.token_addr,
+            nonce,
+            bytes_used: final_bytes,
+            cumulative_amount: final_amount.clone(),
+            expiry,
+            pricing_version: 1,
+            signature: Vec::new(),
+        };
+        dvpn_voucher::sign(
+            &self.signer_priv,
+            self.chain_id,
+            self.settlement_addr,
+            &mut c,
+        )?;
+        let vj: VoucherJson = encode_voucher_json(&c);
+        let resp: DisconnectResponse = post_json(
+            &self.http_client,
+            &format!(
+                "{}/v1/session/disconnect",
+                control_url.trim_end_matches('/')
+            ),
+            &DisconnectRequest {
+                session_id: self.session_id_hex.clone(),
+                auth_sig_hex: None,
+                final_voucher: Some(vj),
+            },
+        )
+        .await?;
+        Ok((resp, c))
+    }
+}
+
+async fn post_json<In: Serialize + ?Sized, Out: DeserializeOwned>(
+    client: &reqwest::Client,
+    url: &str,
+    input: &In,
+) -> Result<Out, String> {
+    let resp = client
+        .post(url)
+        .json(input)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = resp.status();
+    let body = resp.bytes().await.map_err(|e| e.to_string())?;
+    if status != reqwest::StatusCode::OK {
+        return Err(format!(
+            "HTTP {}: {}",
+            status.as_u16(),
+            String::from_utf8_lossy(&body).trim()
+        ));
+    }
+    serde_json::from_slice(&body).map_err(|e| e.to_string())
+}
+
+fn split_host_port(addr: &str) -> Option<(String, String)> {
+    if let Some(rest) = addr.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        let port = tail.strip_prefix(':')?;
+        return Some((host.to_string(), port.to_string()));
+    }
+    let (host, port) = addr.rsplit_once(':')?;
+    if host.contains(':') {
+        return None;
+    }
+    Some((host.to_string(), port.to_string()))
+}
