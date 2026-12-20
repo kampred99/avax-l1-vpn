@@ -7,7 +7,7 @@ use num_bigint::BigUint;
 
 use dvpn_chain::{RpcClient, WalletTier};
 use dvpn_client::{HopTarget, connect_circuit};
-use dvpn_node::{Config, DisconnectRequest, RekeyRequest, Server, TokenRate, VoucherJson};
+use dvpn_node::{Config, DisconnectRequest, RekeyRequest, Server, TokenRate};
 use dvpn_pqc::{NodeIdentity, new_client_hello};
 use dvpn_voucher::{
     Claim, NATIVE_DVPN_ADDRESS, digest, format_address, generate_signer_key, keccak256,
@@ -64,6 +64,7 @@ fn build_rates(usdc: [u8; 20]) -> BTreeMap<[u8; 20], TokenRate> {
     rates
 }
 
+#[allow(clippy::too_many_arguments)]
 fn base_config(
     chain_id: u64,
     settlement: [u8; 20],
@@ -472,6 +473,3 @@ async fn live_anvil_rust_eip712_matches_solidity_on_chain() {
     let sc_tier = rpc.inspect_wallet_tier(&settlement_hex).await.unwrap();
     assert_eq!(sc_tier, WalletTier::SmartAccountErc1271);
 }
-
-#[allow(dead_code)]
-fn _voucher_json_anchor(_: VoucherJson) {}

@@ -20,7 +20,7 @@ impl WalletTier {
     pub const CLASSICAL_EOA: &'static str = "CLASSICAL (EOA/ECDSA — quantum-vulnerable)";
     pub const SMART_ACCOUNT_ERC1271: &'static str =
         "SMART ACCOUNT (ERC-1271 — Quill-ready; PQ requires upstream ML-DSA precompile)";
-    pub const POST_QUANTUM_QULL: &'static str =
+    pub const POST_QUANTUM_QUILL: &'static str =
         "POST-QUANTUM SMART ACCOUNT (Quill ML-DSA verified)";
 }
 
@@ -29,7 +29,7 @@ impl fmt::Display for WalletTier {
         match self {
             WalletTier::ClassicalEoa => f.write_str(Self::CLASSICAL_EOA),
             WalletTier::SmartAccountErc1271 => f.write_str(Self::SMART_ACCOUNT_ERC1271),
-            WalletTier::PostQuantumQuill => f.write_str(Self::POST_QUANTUM_QULL),
+            WalletTier::PostQuantumQuill => f.write_str(Self::POST_QUANTUM_QUILL),
         }
     }
 }

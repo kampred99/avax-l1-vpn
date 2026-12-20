@@ -29,4 +29,3 @@ tokio.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
-dvpn-firewall = { path = "../dvpn-firewall" }

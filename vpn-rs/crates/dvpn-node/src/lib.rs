@@ -9,19 +9,19 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
 use num_bigint::BigUint;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
 
 use dvpn_pqc::{ClientHello, NodeIdentity, ServerHello};
 use dvpn_voucher::{Claim, VoucherResult};
-use dvpn_wireguard::{Backend, PeerUsage};
+use dvpn_wireguard::Backend;
 
 pub const MAX_BATCH_SIZE: usize = 64;
 pub const MAX_REQUEST_BYTES: usize = 1 << 20; // 1 MiB DoS cap
@@ -704,11 +704,11 @@ async fn handle_disconnect(State(s): State<Arc<Server>>, body: Bytes) -> Respons
         .sessions
         .get(&req.session_id)
         .and_then(|active| active.last_voucher.clone());
-    if let Some(v) = final_voucher {
-        if v.cumulative_amount > BigUint::default() {
-            inner.batch_queues.entry(sess.token).or_default().push(v);
-            queued = true;
-        }
+    if let Some(v) = final_voucher
+        && v.cumulative_amount > BigUint::default()
+    {
+        inner.batch_queues.entry(sess.token).or_default().push(v);
+        queued = true;
     }
     let tok_hex = dvpn_voucher::format_address(&sess.token);
     inner.sessions.remove(&req.session_id);
@@ -799,12 +799,3 @@ pub fn parse_bytes32_hex(s: &str) -> VoucherResult<[u8; 32]> {
 
 /// Re-exported for `dvpn-node` binary convenience.
 pub use dvpn_pqc::SUITE_HYBRID_X25519_MLKEM768;
-
-/// Keeps `Value` referenced for downstream crates that build error payloads.
-pub fn error_json(msg: &str) -> Value {
-    json!({"error": msg})
-}
-
-/// Keeps `Json` and `PeerUsage` imports available for tests/extensions.
-#[allow(dead_code)]
-fn _type_anchors(_: Json<Value>, _: &PeerUsage) {}

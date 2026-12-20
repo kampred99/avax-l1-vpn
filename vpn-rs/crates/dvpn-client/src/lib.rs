@@ -119,13 +119,13 @@ pub async fn connect_circuit(
         let info = fetch_node_info(&sess.http_client, &t.control_url)
             .await
             .map_err(|e| format!("hop {i} info: {e}"))?;
-        if info.asn != 0 {
-            if let Some(prev_op) = seen_asn.get(&info.asn) {
-                return Err(format!(
-                    "diversity check failed: hop {i} ({}) shares ASN {} with {prev_op}",
-                    info.operator, info.asn
-                ));
-            }
+        if info.asn != 0
+            && let Some(prev_op) = seen_asn.get(&info.asn)
+        {
+            return Err(format!(
+                "diversity check failed: hop {i} ({}) shares ASN {} with {prev_op}",
+                info.operator, info.asn
+            ));
         }
         seen_asn.insert(info.asn, info.operator.clone());
         infos.push(info);
@@ -184,11 +184,12 @@ pub async fn connect_circuit(
         };
         let mut dns = c_resp.dns.clone();
         if i < targets.len() - 1 {
-            if let Some((next_host, _)) = split_host_port(&infos[i + 1].wg_endpoint) {
-                if next_host.parse::<IpAddr>().is_ok() {
-                    allowed_ips = format!("{next_host}/32");
-                    dns = String::new();
-                }
+            // Outer hops never install DNS; they route only the next hop endpoint IP.
+            dns.clear();
+            if let Some((next_host, _)) = split_host_port(&infos[i + 1].wg_endpoint)
+                && next_host.parse::<IpAddr>().is_ok()
+            {
+                allowed_ips = format!("{next_host}/32");
             }
         }
         let mtu = 1420 - (i as i32 * 80);
