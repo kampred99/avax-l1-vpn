@@ -59,6 +59,7 @@ jobs:
           mkdir -p "dist/${STAGE}"
           cp "${BIN_DIR}/dvpn-node" "${BIN_DIR}/dvpn-client" "dist/${STAGE}/"
           cp systemd/dvpn-node.service README.md LICENSE "dist/${STAGE}/"
+          if [ -f setup.sh ]; then cp setup.sh "dist/${STAGE}/"; fi
           chmod +x "dist/${STAGE}/dvpn-node" "dist/${STAGE}/dvpn-client"
           tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
           cd dist

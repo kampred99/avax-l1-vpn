@@ -1,12 +1,13 @@
 [Unit]
 Description=Avalanche L1 dVPN Node Daemon (WireGuard + Hybrid ML-KEM-768 PSK)
-After=network-online.target
+After=network-online.target dvpn-egress.service
 Wants=network-online.target
 
 [Service]
 Type=simple
 User=root
 StateDirectory=dvpn-node
+EnvironmentFile=-/etc/dvpn-node/node.env
 ExecStart=/usr/local/bin/dvpn-node \
   --listen :8443 \
   --chain-id 42661 \
@@ -18,6 +19,7 @@ ExecStart=/usr/local/bin/dvpn-node \
   --wg-listen-port 51820 \
   --wg-address 10.66.0.1/16 \
   --wg-endpoint REPLACE_WITH_PUBLIC_IP:51820 \
+  --max-psk-age 300 \
   --mock-wg=false \
   --settlement REPLACE_WITH_SETTLEMENT_ADDR \
   --operator REPLACE_WITH_OPERATOR_ADDR \

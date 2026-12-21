@@ -8,10 +8,17 @@ Dokumen ini menjelaskan penggunaan CLI `dvpn-client` (dan library Rust `dvpn-cli
 
 ## 1. Instalasi
 
+### Opsi cepat: `setup.sh client`
+
+```bash
+sudo ./setup.sh client            # install dependency client + dvpn-node/dvpn-client
+sudo ./setup.sh client --dry-run -y
+```
+
 ### Unduh release (Linux x86_64 / aarch64)
 
 ```bash
-VER=v0.2.0
+VER=v0.3.0
 ARCH=linux-x86_64   # atau linux-aarch64
 curl -LO "https://github.com/kampred99/avax-l1-vpn/releases/download/${VER}/avax-l1-dvpn-${VER}-${ARCH}.tar.gz"
 curl -LO "https://github.com/kampred99/avax-l1-vpn/releases/download/${VER}/avax-l1-dvpn-${VER}-${ARCH}.tar.gz.sha256"
@@ -114,6 +121,9 @@ Boolean menerima `--pq-required=false` maupun `--pq-required`. Untuk produksi, s
 3. Per hop: `GET /v1/info` → cek diversity ASN → generate kunci WireGuard X25519 → `POST /v1/session/connect` dengan `ClientHello` (X25519 + ML-KEM-768) + tanda tangan kontrol `connect` (EIP-712/Keccak domain `avax-l1-dvpn:ctrl:v1`).
 4. Node membalas `ServerHello` berisi ciphertext ML-KEM-768, public key ML-DSA-65, dan tanda tangan transcript; client memverifikasi `pq_identity_hash` (jika diharapkan), signature ML-DSA-65, lalu menurunkan PSK WireGuard 256-bit via HKDF-SHA-256.
 5. Client mencetak profil `wg-quick` tiap hop; jika `--out-dir` diset, file `dvpn-hop-1.conf`, `dvpn-hop-2.conf`, ... ditulis dengan permission `0600`.
+6. **Leak protection:** hop internal selalu memakai `AllowedIPs = 0.0.0.0/0, ::/0` sehingga IPv6 tidak bocor lewat tunnel IPv4-only (paket IPv6 di-blackhole bila server tidak mendukung IPv6). Outer hop hanya merutekan endpoint hop berikutnya (`/32` IPv4 atau `/128` IPv6) dan tanpa DNS.
+7. **Diversity:** client menolak hop dengan ASN duplikat (non-nol), operator duplikat, atau subnet endpoint IPv4 `/24` yang sama.
+8. **Rekey wajib:** node default `--max-psk-age 300` menolak voucher jika PSK belum di-rekey melewati batas. Library menyediakan `Session::hops_needing_rekey(max_age)` + `rekey_hop(i)`; integrasi long-running wajib menjalankan loop rekey (mis. tiap 120–240 detik) dan fail-closed.
 
 Contoh dengan lock escrow (USDC):
 
@@ -281,6 +291,9 @@ Crate: `dvpn-client`, `dvpn-node`, `dvpn-pqc`, `dvpn-voucher`, `dvpn-wireguard`,
 | `lockEscrow failed: ... insufficient funds` | Saldo native payer kurang untuk value escrow + gas | Isi DVPN/ETH native di L1 |
 | `--escrow-vault is required` | Set `--payer-private-key` tanpa alamat escrow | Tambahkan `--escrow-vault <EscrowVault>` |
 | Profil WireGuard tidak connect | Pakai node `--mock-wg=true` atau `wg0` belum terkonfigurasi | Jalankan node `--mock-wg=false` (root) agar `wg0` dibuat dengan kunci persisten; cek `wg show wg0` |
+| `HTTP 429` | Rate limit node per-IP atau terlalu banyak handshake | Ulangi setelah jeda; turunkan frekuensi request |
+| `HTTP 401 ... rekey required` | PSK sesi lebih tua dari `--max-psk-age` | Jalankan `rekey_hop` sebelum batas waktu (`hops_needing_rekey`) |
+| `diversity check failed: ... reuses operator / shares endpoint subnet` | Dua hop memakai operator atau subnet IP yang sama | Pilih node dengan operator/ASN/subnet berbeda |
 | `wallet-tier` error RPC | RPC URL/L1 salah atau node belum jalan; `cast chain-id --rpc-url ...` harus `42661` |
 
 ---
@@ -288,6 +301,7 @@ Crate: `dvpn-client`, `dvpn-node`, `dvpn-pqc`, `dvpn-voucher`, `dvpn-wireguard`,
 ## 8. Batasan CLI Saat Ini
 
 1. **Auto lock escrow sudah ada**, tetapi node belum memverifikasi escrow on-chain sebelum melayani sesi; escrow tetap terkunci on-chain dan bisa di-refund setelah `expiresAt` (permissionless, non-pausable) bila sesi gagal.
+   - CLI `connect` bersifat one-shot; untuk sesi panjang gunakan library dan loop `rekey_hop` (node menolak voucher saat PSK melewati `--max-psk-age`, default 300 detik).
 2. `connect` hanya mencetak/menulis profil WireGuard; belum menerapkan `wg-quick up`, belum menjalankan loop voucher tiap 10 MB/60 detik, dan belum memanggil `Settlement.submitBatch`/`finalizeBatch` (pakai library Rust / operator script).
 3. Belum ada dukungan wallet on-chain langsung (EOA/Safe/Quill) selain private key EOA legacy tx; `gen-signer` hanya membuat kunci ephemeral. Verifikasi on-chain memakai `cast`/library.
 4. `--pq-required=true` adalah default; jangan dimatikan untuk penggunaan nyata. Perlindungan post-quantum **on-chain** (Quill ML-DSA precompile) tetap `UPSTREAM DEPENDENCY`.

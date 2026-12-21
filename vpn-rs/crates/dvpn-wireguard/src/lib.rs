@@ -427,10 +427,9 @@ pub fn render_client_config(h: &HopConfig) -> String {
     let _ = writeln!(b, "Endpoint = {}", h.endpoint);
     let allowed = if !h.allowed_ips.is_empty() {
         h.allowed_ips.clone()
-    } else if h.assigned_ip.contains(':') {
-        "0.0.0.0/0, ::/0".to_string()
     } else {
-        "0.0.0.0/0".to_string()
+        // Capture both IPv4 and IPv6 by default so IPv6 traffic cannot leak around an IPv4-only tunnel.
+        "0.0.0.0/0, ::/0".to_string()
     };
     let _ = writeln!(b, "AllowedIPs = {allowed}");
     let _ = writeln!(b, "PersistentKeepalive = 25");
@@ -470,7 +469,7 @@ mod tests {
         });
         assert!(cfg.contains("PresharedKey = AAAA=="));
         assert!(cfg.contains("MTU = 1360"));
-        assert!(cfg.contains("AllowedIPs = 0.0.0.0/0"));
+        assert!(cfg.contains("AllowedIPs = 0.0.0.0/0, ::/0"));
     }
     #[test]
     fn private_key_base64_reloads_same_public_key() {

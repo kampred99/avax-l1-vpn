@@ -41,6 +41,12 @@ struct Args {
     /// Public WireGuard UDP endpoint
     #[arg(long, default_value = "127.0.0.1:51820")]
     wg_endpoint: String,
+    /// Egress network interface used in generated nftables ruleset
+    #[arg(long, default_value = "eth0")]
+    egress_iface: String,
+    /// VPN client subnet used in generated nftables ruleset
+    #[arg(long, default_value = "10.66.0.0/16")]
+    wg_subnet: String,
     /// Directory for persisted ML-DSA-65 identity & WireGuard keys
     #[arg(long, default_value = "dvpn-node-data")]
     keys_dir: String,
@@ -53,9 +59,18 @@ struct Args {
     /// Use in-memory WireGuard backend (set false on Linux root VPS)
     #[arg(long, num_args = 0..=1, default_missing_value = "true", default_value_t = true, action = clap::ArgAction::Set)]
     mock_wg: bool,
+    /// Reject voucher usage when PSK has not been rekeyed within this many seconds (0 = off)
+    #[arg(long, default_value_t = 300)]
+    max_psk_age: u64,
+    /// Bearer token protecting GET /v1/batches (or env DVPN_BATCHES_TOKEN); endpoint locked if unset
+    #[arg(long)]
+    batches_token: Option<String>,
     /// Print egress anti-abuse nftables rules and exit
     #[arg(long, num_args = 0..=1, default_missing_value = "true", default_value_t = false, action = clap::ArgAction::Set)]
     print_nftables: bool,
+    /// Initialize/reload persisted node keys, print identity JSON and exit
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", default_value_t = false, action = clap::ArgAction::Set)]
+    init_keys: bool,
 }
 
 #[tokio::main]
@@ -65,8 +80,30 @@ async fn main() {
     if args.print_nftables {
         print!(
             "{}",
-            dvpn_firewall::render_exit_nftables(&args.wg_iface, "eth0", "10.66.0.0/16")
+            dvpn_firewall::render_exit_nftables(
+                &args.wg_iface,
+                &args.egress_iface,
+                &args.wg_subnet
+            )
         );
+        return;
+    }
+
+    if args.init_keys {
+        match dvpn_node::keys::load_or_create_node_keys(&args.keys_dir) {
+            Ok(keys) => {
+                let out = serde_json::json!({
+                    "keys_dir": args.keys_dir,
+                    "pq_identity_hash": format!("0x{}", hex::encode(keys.identity.identity_hash())),
+                    "wg_public_key": keys.wg_public_key,
+                });
+                println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+            }
+            Err(e) => {
+                eprintln!("load/create node keys in {}: {e}", args.keys_dir);
+                std::process::exit(1);
+            }
+        }
         return;
     }
 
@@ -157,6 +194,11 @@ async fn main() {
             dns: String::new(),
             rates,
             allow_tolerance_b: 0,
+            max_psk_age_sec: args.max_psk_age,
+            batches_token: args
+                .batches_token
+                .clone()
+                .or_else(|| std::env::var("DVPN_BATCHES_TOKEN").ok()),
         },
         id,
         backend,
@@ -192,7 +234,8 @@ async fn main() {
     };
     let srv = Arc::new(srv);
     let app = srv.handler();
-    if let Err(e) = axum::serve(listener, app).await {
+    let service = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+    if let Err(e) = axum::serve(listener, service).await {
         eprintln!("server error: {e}");
         std::process::exit(1);
     }

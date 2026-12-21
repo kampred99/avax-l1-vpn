@@ -38,6 +38,7 @@ pub struct ActiveHop {
     pub assigned_ip: String,
     pub psk: [u8; 32],
     pub rekey_epoch: u64,
+    pub last_rekey_unix: u64,
     pub last_nonce: u64,
     pub wg_config_text: String,
 }
@@ -112,8 +113,10 @@ pub async fn connect_circuit(
         http_client,
     };
 
-    // Enforce ASN diversity across hops when multiple hops are used.
+    // Enforce ASN, operator, and IPv4 /24 endpoint diversity across hops.
     let mut seen_asn: HashMap<u32, String> = HashMap::new();
+    let mut seen_operator: HashMap<String, usize> = HashMap::new();
+    let mut seen_subnet: HashMap<String, usize> = HashMap::new();
     let mut infos: Vec<NodeInfoResponse> = Vec::with_capacity(targets.len());
     for (i, t) in targets.iter().enumerate() {
         let info = fetch_node_info(&sess.http_client, &t.control_url)
@@ -126,6 +129,24 @@ pub async fn connect_circuit(
                 "diversity check failed: hop {i} ({}) shares ASN {} with {prev_op}",
                 info.operator, info.asn
             ));
+        }
+        let op_key = info.operator.to_lowercase();
+        if let Some(prev) = seen_operator.insert(op_key, i) {
+            return Err(format!(
+                "diversity check failed: hop {i} reuses operator {} from hop {prev}",
+                info.operator
+            ));
+        }
+        if let Some((host, _)) = split_host_port(&info.wg_endpoint)
+            && let Ok(IpAddr::V4(v4)) = host.parse::<IpAddr>()
+        {
+            let octets = v4.octets();
+            let prefix = format!("{}.{}.{}.0/24", octets[0], octets[1], octets[2]);
+            if let Some(prev) = seen_subnet.insert(prefix.clone(), i) {
+                return Err(format!(
+                    "diversity check failed: hop {i} shares endpoint subnet {prefix} with hop {prev}"
+                ));
+            }
         }
         seen_asn.insert(info.asn, info.operator.clone());
         infos.push(info);
@@ -176,20 +197,20 @@ pub async fn connect_circuit(
         .map_err(|e| format!("hop {i} hybrid PQ verify: {e}"))?;
 
         // Render WireGuard profile: outer hops route only the next hop endpoint IP;
-        // the innermost (EXIT) hop routes full internet traffic with nested MTU offset.
-        let mut allowed_ips = if c_resp.assigned_ip.contains(':') {
-            "0.0.0.0/0, ::/0".to_string()
-        } else {
-            "0.0.0.0/0".to_string()
-        };
+        // the innermost (EXIT) hop routes full dual-stack traffic (capturing ::/0 too
+        // prevents IPv6 leaks when the tunnel is IPv4-only).
+        let mut allowed_ips = "0.0.0.0/0, ::/0".to_string();
         let mut dns = c_resp.dns.clone();
         if i < targets.len() - 1 {
             // Outer hops never install DNS; they route only the next hop endpoint IP.
             dns.clear();
             if let Some((next_host, _)) = split_host_port(&infos[i + 1].wg_endpoint)
-                && next_host.parse::<IpAddr>().is_ok()
+                && let Ok(ip) = next_host.parse::<IpAddr>()
             {
-                allowed_ips = format!("{next_host}/32");
+                allowed_ips = match ip {
+                    IpAddr::V4(_) => format!("{next_host}/32"),
+                    IpAddr::V6(_) => format!("{next_host}/128"),
+                };
             }
         }
         let mtu = 1420 - (i as i32 * 80);
@@ -216,6 +237,7 @@ pub async fn connect_circuit(
             assigned_ip: c_resp.assigned_ip,
             psk,
             rekey_epoch: 1,
+            last_rekey_unix: now_unix(),
             last_nonce: 0,
             wg_config_text: cfg_text,
         });
@@ -273,6 +295,7 @@ impl Session {
         let h = &mut self.hops[hop_idx];
         h.psk = new_psk;
         h.rekey_epoch = next_epoch;
+        h.last_rekey_unix = now_unix();
         Ok(new_psk)
     }
 
@@ -392,6 +415,29 @@ async fn post_json<In: Serialize + ?Sized, Out: DeserializeOwned>(
         ));
     }
     serde_json::from_slice(&body).map_err(|e| e.to_string())
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+impl Session {
+    /// Returns hop indexes whose PSK is older than `max_age_secs` (for periodic rekey loops).
+    pub fn hops_needing_rekey(&self, max_age_secs: u64) -> Vec<usize> {
+        if max_age_secs == 0 {
+            return Vec::new();
+        }
+        let now = now_unix();
+        self.hops
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| now.saturating_sub(h.last_rekey_unix) >= max_age_secs)
+            .map(|(i, _)| i)
+            .collect()
+    }
 }
 
 fn split_host_port(addr: &str) -> Option<(String, String)> {

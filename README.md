@@ -6,7 +6,7 @@
 Sovereign **Avalanche L1 (Subnet-EVM, ACP-77/99)** decentralized VPN with:
 - **Dual-Rail Payments:** Native **`DVPN`** (`address(0)`, 18 decimals) + **`USDC`** (ERC-20 via ICTT, 6 decimals)
 - **Hardened Foundry Contracts (`contracts/`):** `ProviderRegistry`, `ProviderStaking`, `EscrowVault` (*non-pausable permissionless refund* + per-token conservation invariants), `ERC1271Adapter` (EOA + Safe + future **Avalanche Quill** ML-DSA smart accounts), `Vouchers` (EIP-712), `Settlement` (idempotent batch max 64 + dispute window), and pull-based `RewardsDistributor`
-- **Rust Node Daemon & Multi-Hop Client (`vpn-rs/`):** kernel **WireGuard** + **Hybrid X25519 + ML-KEM-768** (FIPS 203, RustCrypto `ml-kem`) rotating 256-bit PSK + **ML-DSA-65** (FIPS 204, RustCrypto `ml-dsa`) node authentication + **EIP-712** signing/recovery (`k256` + Keccak-256) + persisted node identity/WireGuard keys + auto-provisioned `wg0` + client on-chain `lockEscrow` (USDC approve/native DVPN) + 1/2/3-hop nested configs + egress anti-abuse `nftables` generator
+- **Rust Node Daemon & Multi-Hop Client (`vpn-rs/`):** kernel **WireGuard** + **Hybrid X25519 + ML-KEM-768** (FIPS 203, RustCrypto `ml-kem`) rotating 256-bit PSK + **ML-DSA-65** (FIPS 204, RustCrypto `ml-dsa`) node authentication + **EIP-712** signing/recovery (`k256` + Keccak-256) + persisted node identity/WireGuard keys + auto-provisioned `wg0` + client on-chain `lockEscrow` (USDC approve/native DVPN) + 1/2/3-hop nested configs + hardened egress `nftables` (RFC1918/CGNAT/control-plane block, client isolation) + control-plane per-IP rate limit, concurrency cap, token-protected `/v1/batches`, fail-closed PSK age + IPv6 leak-safe client profiles
   - Crates: `dvpn-pqc`, `dvpn-voucher`, `dvpn-wireguard`, `dvpn-chain`, `dvpn-firewall`, `dvpn-node` (lib + `dvpn-node` bin), `dvpn-client` (lib + `dvpn-client` bin)
   - Wire format, JSON DTOs, and EIP-712/RFC6979 signatures are byte-for-byte compatible with the original Go implementation (removed from HEAD, preserved in git history commit `262abd2`); cross-language interop (Go client ↔ Rust node and Rust client ↔ Go node) was verified during the port.
 
@@ -15,6 +15,20 @@ Sovereign **Avalanche L1 (Subnet-EVM, ACP-77/99)** decentralized VPN with:
 ---
 
 ## Quickstart
+
+### 0. One-command VPS setup (`setup.sh`)
+```bash
+# Node: installs deps + binaries, persists keys, configures WireGuard/nftables/systemd, starts & verifies
+sudo ./setup.sh node \
+  --settlement 0x... --operator 0x... --usdc 0x... --wg-endpoint <PUBLIC_IP>:51820
+
+# Client-only install
+sudo ./setup.sh client
+
+# Preview without changing the system
+./setup.sh node --dry-run -y
+```
+`setup.sh` also supports optional automatic on-chain provider registration (`--rpc-url`, `--staking`, `--registry` + env `DVPN_OPERATOR_KEY`). The `/v1/batches` token is generated and stored in `/etc/dvpn-node/node.env` (mode `0600`, never printed or committed).
 
 ### 1. Smart Contracts (Foundry)
 ```bash

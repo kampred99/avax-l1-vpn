@@ -31,7 +31,11 @@ async fn spawn_server(srv: Arc<Server>) -> TestServer {
     let addr = listener.local_addr().unwrap();
     let app = srv.handler();
     let handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
     });
     TestServer {
         url: format!("http://{addr}"),
@@ -89,6 +93,8 @@ fn base_config(
         dns: String::new(),
         rates,
         allow_tolerance_b: 0,
+        max_psk_age_sec: 0,
+        batches_token: None,
     }
 }
 
@@ -182,8 +188,8 @@ async fn end_to_end_2hop_usdc_hybrid_pq_rekey_metering_and_batch_queue() {
     assert!(
         sess.hops[1]
             .wg_config_text
-            .contains("AllowedIPs = 0.0.0.0/0"),
-        "Exit hop should route full IPv4 tunnel:\n{}",
+            .contains("AllowedIPs = 0.0.0.0/0, ::/0"),
+        "Exit hop should route full dual-stack tunnel (IPv6 leak protection):\n{}",
         sess.hops[1].wg_config_text
     );
 
@@ -200,8 +206,11 @@ async fn end_to_end_2hop_usdc_hybrid_pq_rekey_metering_and_batch_queue() {
     );
 
     // Rotate Exit PQ PSK (epoch 2) and confirm WireGuard PSK updated identically on both sides.
+    sess.hops[1].last_rekey_unix = 1;
+    assert_eq!(sess.hops_needing_rekey(60), vec![1]);
     let old_exit_psk = sess.hops[1].psk;
     let new_exit_psk = sess.rekey_hop(1).await.expect("RekeyHop");
+    assert!(sess.hops_needing_rekey(60).is_empty());
     assert_ne!(new_exit_psk, old_exit_psk, "expected fresh rotated PSK");
     assert_eq!(
         exit_wg.get_peer_psk(&sess.hops[1].client_wg_pub).as_deref(),
@@ -392,6 +401,126 @@ async fn security_regressions_auth_expired_overflow_and_ip_recycling() {
         sess2.hops[0].assigned_ip, first_ip,
         "expected disconnected IP to be recycled"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rate_limit_batches_token_and_psk_age_enforcement() {
+    const CHAIN_ID: u64 = 42661;
+    let settlement = parse_address_hex("0x1111111111111111111111111111111111111111").unwrap();
+    let usdc = parse_address_hex("0x3333333333333333333333333333333333333333").unwrap();
+    let op_addr = parse_address_hex("0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").unwrap();
+    let node_id = NodeIdentity::generate().unwrap();
+    let (_, wg_pub) = generate_keypair().unwrap();
+
+    // 1) Per-IP token bucket: burst=3, no refill -> 4th request gets 429.
+    let mut limited = Server::new(
+        base_config(
+            CHAIN_ID,
+            settlement,
+            op_addr,
+            "EXIT",
+            "SG",
+            13335,
+            "198.51.100.20:51820",
+            wg_pub,
+            build_rates(usdc),
+        ),
+        node_id,
+        Arc::new(MockBackend::new()) as Arc<dyn Backend>,
+    );
+    limited.set_rate_limit(3.0, 0.0);
+    let ts = spawn_server(Arc::new(limited)).await;
+    let http = reqwest::Client::new();
+    for i in 0..3 {
+        let resp = http
+            .get(format!("{}/v1/info", ts.url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "request {i} should pass");
+    }
+    let resp = http
+        .get(format!("{}/v1/info", ts.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // 2) /v1/batches is locked without token, 401 with wrong token, 200 with bearer token.
+    let mut cfg = base_config(
+        CHAIN_ID,
+        settlement,
+        op_addr,
+        "EXIT",
+        "SG",
+        13335,
+        "198.51.100.20:51820",
+        generate_keypair().unwrap().1,
+        build_rates(usdc),
+    );
+    cfg.batches_token = Some("secret-batch-token".to_string());
+    cfg.max_psk_age_sec = 1;
+    let srv = Arc::new(Server::new(
+        cfg,
+        NodeIdentity::generate().unwrap(),
+        Arc::new(MockBackend::new()) as Arc<dyn Backend>,
+    ));
+    let ts2 = spawn_server(srv).await;
+    let resp = http
+        .get(format!("{}/v1/batches", ts2.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let resp = http
+        .get(format!("{}/v1/batches", ts2.url))
+        .bearer_auth("wrong")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let resp = http
+        .get(format!("{}/v1/batches", ts2.url))
+        .bearer_auth("secret-batch-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // 3) PSK age enforcement: usage rejected after max age until rekey succeeds.
+    let (signer_priv, _) = generate_signer_key().unwrap();
+    let mut sess = connect_circuit(
+        CHAIN_ID,
+        settlement,
+        keccak256(&[b"psk-age-session"]),
+        usdc,
+        &signer_priv,
+        vec![HopTarget {
+            control_url: ts2.url.clone(),
+            expected_identity_hash: None,
+            hop_max_amount: BigUint::from(500_000u32),
+        }],
+        true,
+    )
+    .await
+    .expect("ConnectCircuit");
+    tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
+    let exp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    let err = sess
+        .send_signed_usage(0, 10 << 20, &BigUint::from(100_000u32), exp)
+        .await
+        .expect_err("stale PSK should be rejected");
+    assert!(err.contains("rekey required"), "unexpected error: {err}");
+    sess.rekey_hop(0).await.expect("rekey");
+    let (resp, _) = sess
+        .send_signed_usage(0, 10 << 20, &BigUint::from(100_000u32), exp)
+        .await
+        .expect("usage after rekey should pass");
+    assert!(resp.accepted);
 }
 
 #[tokio::test(flavor = "multi_thread")]

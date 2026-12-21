@@ -29,7 +29,7 @@ Node operator (`ENTRY`, `MIDDLE`, `EXIT`, atau `ALL`) menyediakan kontrol plane 
 
 ```bash
 # x86_64; ganti ke linux-aarch64 pada mesin ARM64
-VER=v0.2.0
+VER=v0.3.0
 ARCH=linux-x86_64
 curl -LO "https://github.com/kampred99/avax-l1-vpn/releases/download/${VER}/avax-l1-dvpn-${VER}-${ARCH}.tar.gz"
 curl -LO "https://github.com/kampred99/avax-l1-vpn/releases/download/${VER}/avax-l1-dvpn-${VER}-${ARCH}.tar.gz.sha256"
@@ -43,7 +43,38 @@ dvpn-node --help
 
 `SHA256SUMS.txt` untuk semua arsip tersedia di halaman release yang sama.
 
-### Opsi B — Build dari source
+### Opsi B — Satu perintah dengan `setup.sh` (paling mudah)
+
+Dari root repo (atau unduh `setup.sh` dari release):
+
+```bash
+sudo ./setup.sh node \
+  --version v0.3.0 \
+  --settlement 0xa513E6E4b8f2a923D98304ec87F64353C4D5C853 \
+  --operator 0x70997970C51812dc3A010C7d01b50e0d17dc79C8 \
+  --usdc 0x5FbDB2315678afecb367f032d93F642f64180aa3 \
+  --wg-endpoint <PUBLIC_IP>:51820
+```
+
+Yang dilakukan `setup.sh node` sampai selesai:
+1. Install dependency (`curl`, `jq`, `wireguard-tools`, `iproute2`, `nftables`).
+2. Unduh release + verifikasi SHA256 (atau `--from-source` untuk build lokal), install `/usr/local/bin/dvpn-node`, `dvpn-client`, `dvpn-setup`.
+3. Buat/muat kunci persisten di `/var/lib/dvpn-node` (mode `0700`, file `0600`) dan simpan `identity.json`.
+4. Generate token `/v1/batches` ke `/etc/dvpn-node/node.env` (mode `0600`).
+5. Generate + validasi + apply nftables egress hardening, install `dvpn-egress.service`.
+6. Set sysctl forwarding/hardening dan modprobe conntrack helper off.
+7. Tulis `dvpn-node.service` + `EnvironmentFile`, enable + start, lalu verifikasi `/v1/info`.
+8. Opsional: jika `--rpc-url --staking --registry` + env `DVPN_OPERATOR_KEY` diberikan dan `cast` tersedia, otomatis `stake()`, `registerProvider`, dan `setTokenPricing`.
+
+Varian:
+```bash
+sudo ./setup.sh node --from-source            # build dari ./vpn-rs (butuh cargo)
+./setup.sh node --dry-run -y                  # preview tanpa mengubah sistem
+sudo ./setup.sh node ... --rpc-url http://127.0.0.1:8545 --staking 0x... --registry 0x...
+# dengan env DVPN_OPERATOR_KEY=0x... untuk auto-register
+```
+
+### Opsi C — Build dari source manual
 
 ```bash
 git clone https://github.com/kampred99/avax-l1-vpn.git
@@ -86,20 +117,20 @@ ip addr show dev wg0
 
 ### 3.2 Aturan egress anti-abuse (Exit Node)
 
-Binary yang sama dapat mencetak ruleset `nftables` (memblokir SMTP keluar, lateral probing RFC1918/link-local, dan rate-limit SYN):
+Binary yang sama dapat mencetak ruleset `nftables` yang di-hardening (blokir SMTP keluar, RFC1918/CGNAT/link-local/loopback/multicast IPv4+IPv6, akses ke port kontrol `22/8443/9650`, isolasi antar-client `wg0→wg0`, `ct state invalid drop`, rate-limit SYN):
 
 ```bash
-dvpn-node --wg-iface wg0 --print-nftables | sudo tee /etc/nftables.d/dvpn-egress.nft
-# Validasi dulu sebelum apply
-sudo nft -c -f /etc/nftables.d/dvpn-egress.nft
+dvpn-node --wg-iface wg0 --egress-iface eth0 --wg-subnet 10.66.0.0/16 --print-nftables \
+  | sudo tee /etc/nftables.d/dvpn-egress.nft
+sudo nft -c -f /etc/nftables.d/dvpn-egress.nft   # validasi
 sudo nft -f /etc/nftables.d/dvpn-egress.nft
 ```
 
 Catatan:
-- Interface egress di template di-hardcode `eth0`; sesuaikan bila nama interface VPS berbeda (`ip route`).
-- Pastikan subnet VPN (`10.66.0.0/16`) cocok dengan `Address`/pool klien.
-- Aktifkan IP forwarding: `sudo sysctl -w net.ipv4.ip_forward=1` dan persist di `/etc/sysctl.d/99-dvpn.conf`.
-- Simpan include di `/etc/nftables.conf` bila ingin bertahan setelah reboot.
+- `--egress-iface` default `eth0`; `--wg-subnet` default `10.66.0.0/16`.
+- `setup.sh node` sudah membuat `dvpn-egress.service` (oneshot `nft -f`) agar rules bertahan setelah reboot.
+- Pastikan IP forwarding aktif (`net.ipv4.ip_forward=1`) — `setup.sh` menulis `/etc/sysctl.d/99-dvpn-node.conf` dan menonaktifkan `nf_conntrack_helper`.
+- Jangan menjalankan daemon dengan `--mock-wg=false` tanpa root/CAP_NET_ADMIN.
 
 ### 3.3 Firewall host
 
@@ -131,6 +162,7 @@ Wants=network-online.target
 Type=simple
 User=root
 StateDirectory=dvpn-node
+EnvironmentFile=-/etc/dvpn-node/node.env
 ExecStart=/usr/local/bin/dvpn-node \
   --listen :8443 \
   --chain-id 42661 \
@@ -142,6 +174,7 @@ ExecStart=/usr/local/bin/dvpn-node \
   --wg-listen-port 51820 \
   --wg-address 10.66.0.1/16 \
   --wg-endpoint REPLACE_WITH_PUBLIC_IP:51820 \
+  --max-psk-age 300 \
   --mock-wg=false \
   --settlement REPLACE_WITH_SETTLEMENT_ADDR \
   --operator REPLACE_WITH_OPERATOR_ADDR \
@@ -182,6 +215,11 @@ sudo systemctl enable --now dvpn-node
 | `--wg-listen-port` | `51820` | Port UDP listen interface WireGuard (mode kernel) |
 | `--wg-address` | `10.66.0.1/16` | Gateway/subnet interface WireGuard (mode kernel) |
 | `--wg-endpoint` | `127.0.0.1:51820` | Endpoint UDP publik yang diiklankan ke klien |
+| `--egress-iface` | `eth0` | Interface egress untuk ruleset nftables |
+| `--wg-subnet` | `10.66.0.0/16` | Subnet klien untuk masquerade nftables |
+| `--max-psk-age` | `300` | Tolak voucher jika PSK belum di-rekey melewati batas detik ini (`0` = off) |
+| `--batches-token` | env `DVPN_BATCHES_TOKEN` | Bearer token untuk `GET /v1/batches` (wajib; endpoint terkunci bila kosong) |
+| `--init-keys` | `false` | Inisialisasi/muat kunci, cetak JSON identitas, lalu keluar |
 | `--mock-wg` | `true` | `false` untuk memakai `wg` kernel; `true` untuk in-memory (tes) |
 | `--print-nftables` | `false` | Cetak ruleset egress lalu keluar |
 
@@ -287,7 +325,10 @@ cast send $REGISTRY "setTokenPricing(address,uint256,uint256,bool)" \
 ### 6.4 Settlement & payout
 
 - Saat sesi berakhir (`POST /v1/session/disconnect` dengan `final_voucher`), node mengantrikan klaim per token di memori.
-- Daftar klaim per token (sudah dipecah per `MAX_BATCH=64`) tersedia di `GET /v1/batches`; lindungi endpoint ini.
+- Daftar klaim per token (sudah dipecah per `MAX_BATCH=64`) tersedia di `GET /v1/batches` dan **wajib Bearer token** (`--batches-token` / env `DVPN_BATCHES_TOKEN`; kosong = `403`). Contoh:
+  ```bash
+  sudo sh -c '. /etc/dvpn-node/node.env; curl -s -H "Authorization: Bearer $DVPN_BATCHES_TOKEN" http://127.0.0.1:8443/v1/batches'
+  ```
 - **Belum otomatis on-chain:** daemon belum mengirim `Settlement.submitBatch(claims, receiptsRoot)`; operator/fase berikutnya mengonversi `VoucherJSON` ke `VoucherClaim[]` lalu mengirim dari alamat operator. Setelah `DISPUTE_WINDOW` (default deploy dev `600` detik; harus ≤ `UNBOND_DELAY` 7 hari) panggil `finalizeBatch(batchId)`.
 - Payout: `90%` operator (ke `claimable[provider][token]`), `3%` validator pool, `2%` security pool, sisanya (`5%`, termasuk sisa pembulatan) treasury. Provider menarik via `RewardsDistributor.claimRewards(token)`.
 - Unstake: `requestUnstake(amount)` lalu tunggu `UNBOND_DELAY` (7 hari) sebelum `withdrawUnstaked()`.
@@ -308,21 +349,25 @@ cast send $REGISTRY "setTokenPricing(address,uint256,uint256,bool)" \
 | `401 voucher expired/nonce/amount` | Klaim mundur atau melebihi `hop_max_amount`/harga minimum | Pastikan nonce naik, `bytes_used` tidak turun, expiry di masa depan, nominal ≥ `bytes_used × price_per_gb / 2^30` |
 | `503 tunnel IP pool exhausted` | Pool `10.66.0.2..10.66.255.254` habis | Putuskan sesi idle atau restart (state di RAM) |
 | Klien gagal handshake WireGuard | Node memakai kunci WG in-memory yang tidak terpasang di `wg0` | Lihat Batasan; gunakan mock-wg untuk uji control plane |
-| `/v1/batches` terbuka ke publik | Tidak ada auth bawaan | Batasi via firewall/reverse proxy |
+| `/v1/batches` 403 | Token belum dikonfigurasi | Set `--batches-token` atau `DVPN_BATCHES_TOKEN` (setup.sh menyimpannya di `/etc/dvpn-node/node.env`) |
+| `/v1/batches` 401 | Token salah | Pakai `Authorization: Bearer <token>` yang sama |
+| HTTP `429` | Rate limit per-IP / terlalu banyak handshake bersamaan | Perlambat request atau naikkan kapasitas lewat reverse proxy/konfigurasi |
+| `401 ... rekey required` | PSK sesi lebih tua dari `--max-psk-age` | Panggil rekey berkala dari client (`hops_needing_rekey` + `rekey_hop`); node fail-closed |
 
 ---
 
 ## 8. Batasan Saat Ini (pra-produksi)
 
-Sudah berfungsi dan terverifikasi lokal: kontrol plane Hybrid PQ, persistensi identitas/kunci node, provisioning interface WireGuard kernel otomatis (`--mock-wg=false`), dan **tunnel kernel WireGuard 1-hop end-to-end** (handshake + ping gateway `10.66.0.1` di network namespace uji).
+Sudah berfungsi dan terverifikasi lokal: kontrol plane Hybrid PQ, persistensi identitas/kunci node, provisioning interface WireGuard kernel otomatis (`--mock-wg=false`), **tunnel kernel WireGuard 1-hop end-to-end** (handshake + ping gateway `10.66.0.1`), nftables hardening (RFC1918/CGNAT/isolasi client/control-port block), rate limit per-IP + batas handshake bersamaan, proteksi token `/v1/batches`, dan fail-closed PSK age (`--max-psk-age`).
 
 Yang masih terbatas:
 
 1. **Submit settlement manual:** antrean `/v1/batches` belum dikirim otomatis ke `Settlement.submitBatch`.
-2. **Control plane HTTP polos:** pasang reverse proxy TLS (Caddy/Nginx) atau batasi akses; belum ada auth untuk `/v1/batches`.
+2. **Control plane HTTP polos:** rate limit/token sudah ada, tetapi pasang reverse proxy TLS (Caddy/Nginx) untuk enkripsi transport dan sembunyikan port `8443` dari publik.
 3. **Belum ada verifikasi escrow on-chain di daemon:** node memverifikasi voucher EIP-712, belum mengecek `EscrowVault.lockEscrow` sebelum melayani sesi (integrasi fase berikutnya).
-4. **Forwarding multi-hop/exit NAT manual:** untuk Exit Node, aktifkan `net.ipv4.ip_forward=1` dan pasang ruleset nftables (`--print-nftables`); routing antar-hop 2/3-hop belum diotomatisasi.
-5. **Belum ada enkripsi at-rest/HSM untuk kunci node:** file kunci dilindungi permission `0600` di `--keys-dir`; gunakan disk terenkripsi/backup aman.
-6. **Avalanche Quill (ML-DSA on-chain)** masih `UPSTREAM DEPENDENCY`; EOA ECDSA low-S sudah didukung dan diuji.
+4. **Forwarding multi-hop/exit NAT manual:** untuk Exit Node, `setup.sh` mengaktifkan `ip_forward` + nftables; routing antar-hop 2/3-hop belum diotomatisasi.
+5. **Belum ada enkripsi at-rest/HSM untuk kunci node:** file kunci dilindungi `0600` di `--keys-dir`; gunakan disk terenkripsi/backup aman.
+6. **Belum ada reputasi otomatis & formal verification:** health-probe/VRF reliability serta model ProVerif/Tamarin masih backlog riset (lihat `docs/RESEARCH-ARXIV.md`).
+7. **Avalanche Quill (ML-DSA on-chain)** masih `UPSTREAM DEPENDENCY`; EOA ECDSA low-S sudah didukung dan diuji.
 
 Kontribusi perbaikan dipersilakan lewat branch/PR di [github.com/kampred99/avax-l1-vpn](https://github.com/kampred99/avax-l1-vpn).

@@ -6,18 +6,21 @@
 //! - RAM-only session state (no-log policy) + chunked per-token batch settlement queue (max 64)
 
 use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{StatusCode, header};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use num_bigint::BigUint;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 
 use dvpn_pqc::{ClientHello, NodeIdentity, ServerHello};
 use dvpn_voucher::{Claim, VoucherResult};
@@ -72,6 +75,10 @@ pub struct Config {
     pub dns: String,
     pub rates: BTreeMap<[u8; 20], TokenRate>,
     pub allow_tolerance_b: u64,
+    /// Reject voucher usage if the session's PSK hasn't been rotated within this many seconds (0 = off).
+    pub max_psk_age_sec: u64,
+    /// Optional bearer token protecting `GET /v1/batches` (None = endpoint locked).
+    pub batches_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,6 +180,7 @@ struct ActiveSession {
     client_wg_pub: String,
     assigned_ip: String,
     rekey_epoch: u64,
+    last_rekey_at: u64,
     last_nonce: u64,
     last_bytes_used: u64,
     last_amount: BigUint,
@@ -186,11 +194,20 @@ struct Inner {
     batch_queues: BTreeMap<[u8; 20], Vec<Claim>>,
 }
 
+struct RateBucket {
+    tokens: f64,
+    last: Instant,
+}
+
 pub struct Server {
     cfg: Config,
     identity: NodeIdentity,
     wg: Arc<dyn Backend>,
     inner: Mutex<Inner>,
+    rate_buckets: Mutex<HashMap<IpAddr, RateBucket>>,
+    rate_burst: f64,
+    rate_refill_per_sec: f64,
+    handshake_sem: Arc<Semaphore>,
 }
 
 impl Server {
@@ -212,6 +229,46 @@ impl Server {
                 free_ips: Vec::new(),
                 batch_queues: BTreeMap::new(),
             }),
+            rate_buckets: Mutex::new(HashMap::new()),
+            rate_burst: 120.0,
+            rate_refill_per_sec: 2.0,
+            handshake_sem: Arc::new(Semaphore::new(32)),
+        }
+    }
+
+    /// Override per-IP token-bucket burst/refill (mainly for tests or stricter deployments).
+    pub fn set_rate_limit(&mut self, burst: f64, refill_per_sec: f64) {
+        self.rate_burst = burst.max(1.0);
+        self.rate_refill_per_sec = refill_per_sec.max(0.0);
+        self.rate_buckets.lock().unwrap().clear();
+    }
+
+    /// Override max concurrent expensive connect/rekey handshakes.
+    pub fn set_max_concurrent_handshakes(&mut self, n: usize) {
+        self.handshake_sem = Arc::new(Semaphore::new(n.max(1)));
+    }
+
+    fn allow_request(&self, ip: Option<IpAddr>) -> bool {
+        let Some(ip) = ip else {
+            return true;
+        };
+        let now = Instant::now();
+        let mut buckets = self.rate_buckets.lock().unwrap();
+        if buckets.len() > 4096 {
+            buckets.retain(|_, b| now.duration_since(b.last) < Duration::from_secs(300));
+        }
+        let bucket = buckets.entry(ip).or_insert(RateBucket {
+            tokens: self.rate_burst,
+            last: now,
+        });
+        let elapsed = now.duration_since(bucket.last).as_secs_f64();
+        bucket.tokens = (bucket.tokens + elapsed * self.rate_refill_per_sec).min(self.rate_burst);
+        bucket.last = now;
+        if bucket.tokens >= 1.0 {
+            bucket.tokens -= 1.0;
+            true
+        } else {
+            false
         }
     }
 
@@ -272,6 +329,10 @@ impl Server {
             .route("/v1/session/disconnect", post(handle_disconnect))
             .route("/v1/batches", get(handle_batches))
             .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
+            .layer(middleware::from_fn_with_state(
+                self.clone(),
+                rate_limit_middleware,
+            ))
             .with_state(self.clone())
     }
 
@@ -281,6 +342,16 @@ impl Server {
         c: &Claim,
         metered_bytes: u64,
     ) -> VoucherResult<()> {
+        let now_secs = now_unix();
+        if self.cfg.max_psk_age_sec > 0 {
+            let age = now_secs.saturating_sub(sess.last_rekey_at);
+            if age > self.cfg.max_psk_age_sec {
+                return Err(format!(
+                    "rekey required: PSK age {age}s exceeds {}s",
+                    self.cfg.max_psk_age_sec
+                ));
+            }
+        }
         if c.session_id != sess.session_id {
             return Err("voucher session_id mismatch".to_string());
         }
@@ -368,6 +439,51 @@ fn write_err(status: StatusCode, msg: impl Into<String>) -> Response {
 
 fn parse_json<T: for<'de> Deserialize<'de>>(body: &Bytes) -> Result<T, String> {
     serde_json::from_slice(body).map_err(|e| e.to_string())
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn too_many_requests(msg: &str) -> Response {
+    let mut resp = write_err(StatusCode::TOO_MANY_REQUESTS, msg);
+    resp.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    resp
+}
+
+async fn rate_limit_middleware(State(s): State<Arc<Server>>, req: Request, next: Next) -> Response {
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip());
+    if !s.allow_request(peer_ip) {
+        return too_many_requests("rate limit exceeded");
+    }
+    let path = req.uri().path().to_string();
+    if path == "/v1/session/connect" || path == "/v1/session/rekey" {
+        let Ok(permit) = s.handshake_sem.clone().try_acquire_owned() else {
+            return too_many_requests("too many concurrent handshakes");
+        };
+        let resp = next.run(req).await;
+        drop(permit);
+        return resp;
+    }
+    next.run(req).await
 }
 
 async fn handle_info(State(s): State<Arc<Server>>) -> Response {
@@ -504,6 +620,7 @@ async fn handle_connect(State(s): State<Arc<Server>>, body: Bytes) -> Response {
             client_wg_pub: req.client_wg_pub.clone(),
             assigned_ip: assigned_ip.clone(),
             rekey_epoch: client_hello.rekey_epoch,
+            last_rekey_at: now_unix(),
             last_nonce: 0,
             last_bytes_used: 0,
             last_amount: BigUint::default(),
@@ -585,6 +702,7 @@ async fn handle_rekey(State(s): State<Arc<Server>>, body: Bytes) -> Response {
     let new_epoch = client_hello.rekey_epoch;
     if let Some(sess) = inner.sessions.get_mut(&req.session_id) {
         sess.rekey_epoch = new_epoch;
+        sess.last_rekey_at = now_unix();
     }
     drop(inner);
 
@@ -724,7 +842,27 @@ async fn handle_disconnect(State(s): State<Arc<Server>>, body: Bytes) -> Respons
     )
 }
 
-async fn handle_batches(State(s): State<Arc<Server>>) -> Response {
+async fn handle_batches(State(s): State<Arc<Server>>, headers: HeaderMap) -> Response {
+    let Some(expected) = s.cfg.batches_token.as_deref() else {
+        return write_err(
+            StatusCode::FORBIDDEN,
+            "batches endpoint locked: configure --batches-token",
+        );
+    };
+    let provided = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .or_else(|| {
+            headers
+                .get("x-api-key")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+        });
+    if !matches!(provided, Some(p) if constant_time_eq(p.as_bytes(), expected.as_bytes())) {
+        return write_err(StatusCode::UNAUTHORIZED, "invalid batches token");
+    }
     let tokens: Vec<[u8; 20]> = s
         .inner
         .lock()
