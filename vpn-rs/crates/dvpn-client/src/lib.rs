@@ -546,6 +546,46 @@ pub async fn probe_node(
     })
 }
 
+/// Sends fixed-size UDP chaff packets at a fixed rate (inside an active tunnel)
+/// to provide opt-in cover traffic against timing/volume analysis.
+pub async fn run_cover_traffic(
+    target: std::net::SocketAddr,
+    packets_per_sec: u32,
+    payload_size: usize,
+    max_packets: Option<u64>,
+) -> Result<u64, String> {
+    if packets_per_sec == 0 || packets_per_sec > 10_000 {
+        return Err("packets_per_sec must be in 1..=10000".to_string());
+    }
+    if !(64..=65_507).contains(&payload_size) {
+        return Err("payload size must be 64..=65507 bytes".to_string());
+    }
+    let sock = tokio::net::UdpSocket::bind("0.0.0.0:0")
+        .await
+        .map_err(|e| format!("bind cover socket: {e}"))?;
+    let payload = vec![0xA5u8; payload_size];
+    let interval = std::time::Duration::from_secs_f64(1.0 / packets_per_sec as f64);
+    let mut sent = 0u64;
+    loop {
+        if let Some(max) = max_packets
+            && sent >= max
+        {
+            break;
+        }
+        sock.send_to(&payload, target)
+            .await
+            .map_err(|e| format!("cover send: {e}"))?;
+        sent += 1;
+        if let Some(max) = max_packets
+            && sent >= max
+        {
+            break;
+        }
+        tokio::time::sleep(interval).await;
+    }
+    Ok(sent)
+}
+
 fn now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

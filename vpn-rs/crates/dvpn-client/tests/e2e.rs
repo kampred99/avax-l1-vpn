@@ -6,7 +6,7 @@ use axum::http::StatusCode;
 use num_bigint::BigUint;
 
 use dvpn_chain::{RpcClient, WalletTier};
-use dvpn_client::{HopTarget, connect_circuit, probe_node};
+use dvpn_client::{HopTarget, connect_circuit, probe_node, run_cover_traffic};
 use dvpn_node::{Config, DisconnectRequest, RekeyRequest, Server, TokenRate};
 use dvpn_pqc::{NodeIdentity, new_client_hello};
 use dvpn_voucher::{
@@ -401,6 +401,88 @@ async fn security_regressions_auth_expired_overflow_and_ip_recycling() {
         sess2.hops[0].assigned_ip, first_ip,
         "expected disconnected IP to be recycled"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signed_policy_attestation_and_domain_proofs() {
+    let settlement = parse_address_hex("0x1111111111111111111111111111111111111111").unwrap();
+    let usdc = parse_address_hex("0x3333333333333333333333333333333333333333").unwrap();
+    let op = parse_address_hex("0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").unwrap();
+    let (_, wg_pub) = generate_keypair().unwrap();
+    let mut srv = Server::new(
+        base_config(
+            42661,
+            settlement,
+            op,
+            "EXIT",
+            "SG",
+            13335,
+            "198.51.100.20:51820",
+            wg_pub,
+            build_rates(usdc),
+        ),
+        NodeIdentity::generate().unwrap(),
+        Arc::new(MockBackend::new()) as Arc<dyn Backend>,
+    );
+    srv.set_policy_domains(Some(&[
+        "example.com".to_string(),
+        "docs.example.com".to_string(),
+        "api.example.com".to_string(),
+    ]))
+    .unwrap();
+    let ts = spawn_server(Arc::new(srv)).await;
+    let http = reqwest::Client::new();
+    let info = dvpn_client::fetch_node_info(&http, &ts.url).await.unwrap();
+    let policy = info.policy.expect("policy info");
+    dvpn_node::policy::verify_policy_attestation(&info.pq_identity_hash, &policy).unwrap();
+    assert_eq!(policy.domain_count, 3);
+    let proof: dvpn_node::policy::DomainProof = http
+        .get(format!(
+            "{}/v1/policy/proof?domain=docs.example.com",
+            ts.url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(dvpn_node::policy::verify_domain_proof(
+        &proof,
+        &policy.domains_merkle_root
+    ));
+    assert!(!dvpn_node::policy::verify_domain_proof(
+        &proof,
+        &format!("0x{}", "00".repeat(32))
+    ));
+    let resp = http
+        .get(format!("{}/v1/policy/proof?domain=evil.com", ts.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cover_traffic_sends_fixed_size_packets() {
+    let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = receiver.local_addr().unwrap();
+    let sent = run_cover_traffic(addr, 200, 512, Some(4)).await.unwrap();
+    assert_eq!(sent, 4);
+    let mut buf = [0u8; 2048];
+    for _ in 0..4 {
+        let (n, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            receiver.recv_from(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(n, 512);
+        assert!(buf[..n].iter().all(|b| *b == 0xA5));
+    }
+    assert!(run_cover_traffic(addr, 0, 512, Some(1)).await.is_err());
+    assert!(run_cover_traffic(addr, 10, 8, Some(1)).await.is_err());
 }
 
 #[tokio::test(flavor = "multi_thread")]

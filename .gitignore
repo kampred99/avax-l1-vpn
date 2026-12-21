@@ -18,3 +18,7 @@ vpn-rs/target/
 .DS_Store
 Thumbs.db
 *.swp
+
+# TLC model-checker artifacts
+formal/states/
+formal/*_TTrace_*

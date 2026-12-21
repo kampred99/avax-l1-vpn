@@ -5,6 +5,7 @@ import {Script, console2} from "forge-std/Script.sol";
 import {ERC1271Adapter} from "../src/account/ERC1271Adapter.sol";
 import {ProviderStaking} from "../src/registry/ProviderStaking.sol";
 import {ProviderRegistry} from "../src/registry/ProviderRegistry.sol";
+import {ProviderReputation} from "../src/registry/ProviderReputation.sol";
 import {EscrowVault} from "../src/payments/EscrowVault.sol";
 import {RewardsDistributor} from "../src/payments/RewardsDistributor.sol";
 import {Settlement} from "../src/payments/Settlement.sol";
@@ -23,6 +24,7 @@ contract DeployScript is Script {
         uint256 minStake = vm.envOr("MIN_PROVIDER_STAKE", uint256(1 ether));
         uint64 disputeWindow = uint64(vm.envOr("DISPUTE_WINDOW_SEC", uint256(600)));
         address usdcAddress = vm.envOr("USDC_ADDRESS", address(0));
+        uint8 reputationQuorum = uint8(vm.envOr("REPUTATION_QUORUM", uint256(2)));
 
         vm.startBroadcast(deployerKey);
 
@@ -35,6 +37,7 @@ contract DeployScript is Script {
         ERC1271Adapter adapter = new ERC1271Adapter();
         ProviderStaking staking = new ProviderStaking(deployer, minStake, treasury);
         ProviderRegistry registry = new ProviderRegistry(deployer, address(staking));
+        ProviderReputation reputation = new ProviderReputation(deployer, reputationQuorum);
         EscrowVault escrow = new EscrowVault(deployer);
         RewardsDistributor rewards = new RewardsDistributor(deployer);
         Settlement settlement = new Settlement(
@@ -62,6 +65,7 @@ contract DeployScript is Script {
         console2.log("ERC1271Adapter    :", address(adapter));
         console2.log("ProviderStaking   :", address(staking));
         console2.log("ProviderRegistry  :", address(registry));
+        console2.log("ProviderReputation:", address(reputation));
         console2.log("EscrowVault       :", address(escrow));
         console2.log("RewardsDistributor:", address(rewards));
         console2.log("Settlement        :", address(settlement));

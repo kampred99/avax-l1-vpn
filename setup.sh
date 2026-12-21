@@ -9,7 +9,7 @@
 set -euo pipefail
 
 REPO="kampred99/avax-l1-vpn"
-DEFAULT_VERSION="v0.4.0"
+DEFAULT_VERSION="v0.5.0"
 NODE_KEYS_DIR="/var/lib/dvpn-node"
 NODE_ENV_DIR="/etc/dvpn-node"
 NODE_ENV_FILE="${NODE_ENV_DIR}/node.env"
@@ -40,6 +40,8 @@ WG_ENDPOINT=""
 EGRESS_IFACE=""
 EGRESS_ALLOW_CIDR=""
 EGRESS_BLOCK_CIDR=""
+CHAFF_PORT="0"
+POLICY_DOMAINS_FILE=""
 MAX_PSK_AGE="300"
 BATCHES_TOKEN=""
 RPC_URL=""
@@ -60,7 +62,7 @@ avax-l1-vpn setup.sh — install & configure dvpn-node / dvpn-client end-to-end
 Usage:
   sudo ./setup.sh node [options]       Install + configure + start node (default)
   sudo ./setup.sh client [options]     Install client binaries + WireGuard tools only
-       ./setup.sh validator            Show L1 validator onboarding pointer
+  sudo ./setup.sh validator            Install Avalanche CLI + print validator onboarding steps
   ./setup.sh --help
 
 Common options:
@@ -86,6 +88,8 @@ Node options:
   --egress-iface <if>    Public egress interface (default: default-route iface)
   --egress-allow-cidr <csv>  Restricted exit: only allow these destination CIDRs
   --egress-block-cidr <csv>  Extra destination CIDRs to block
+  --chaff-port <port>    Enable node UDP chaff discard sink (default 0 = off)
+  --policy-domains-file <path>  Signed Merkle domain allowlist (one domain/line)
   --max-psk-age <sec>    Fail-closed rekey requirement (default 300, 0=off)
   --batches-token <tok>  Token for GET /v1/batches (default: reuse/generate)
 
@@ -121,6 +125,8 @@ while [[ $# -gt 0 ]]; do
     --egress-iface) EGRESS_IFACE="${2:?}"; shift 2 ;;
     --egress-allow-cidr) EGRESS_ALLOW_CIDR="${2:?}"; shift 2 ;;
     --egress-block-cidr) EGRESS_BLOCK_CIDR="${2:?}"; shift 2 ;;
+    --chaff-port) CHAFF_PORT="${2:?}"; shift 2 ;;
+    --policy-domains-file) POLICY_DOMAINS_FILE="${2:?}"; shift 2 ;;
     --max-psk-age) MAX_PSK_AGE="${2:?}"; shift 2 ;;
     --batches-token) BATCHES_TOKEN="${2:?}"; shift 2 ;;
     --rpc-url) RPC_URL="${2:?}"; shift 2 ;;
@@ -376,6 +382,9 @@ EOF
   fi
 
   # 5) systemd unit
+  local extra_args=""
+  [[ "$CHAFF_PORT" != "0" ]] && extra_args+=" --chaff-port ${CHAFF_PORT}"
+  [[ -n "$POLICY_DOMAINS_FILE" ]] && extra_args+=" --policy-domains-file ${POLICY_DOMAINS_FILE}"
   run tee "$UNIT_FILE" >/dev/null <<EOF
 [Unit]
 Description=Avalanche L1 dVPN Node Daemon (WireGuard + Hybrid ML-KEM-768 PSK)
@@ -402,7 +411,7 @@ ExecStart=/usr/local/bin/dvpn-node \\
   --mock-wg=false \\
   --settlement ${SETTLEMENT} \\
   --operator ${OPERATOR} \\
-  --usdc ${USDC}
+  --usdc ${USDC}${extra_args}
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=false
@@ -509,15 +518,48 @@ EOF
 }
 
 setup_validator() {
+  [[ "$DRY_RUN" == "1" || "$(id -u)" == "0" ]] || die "Run as root (sudo ./setup.sh validator)"
+  install_packages curl ca-certificates jq tar coreutils
+  local arch_cli asset ver tag tmp
+  case "$(uname -m)" in
+    x86_64|amd64) arch_cli="amd64" ;;
+    aarch64|arm64) arch_cli="arm64" ;;
+    *) die "Unsupported architecture for avalanche-cli: $(uname -m)" ;;
+  esac
+  tag="${VERSION:-}"
+  if [[ "$DRY_RUN" == "1" ]]; then
+    tag="${tag:-v1.9.7}"
+  elif [[ -z "$tag" ]]; then
+    tag="$(curl -fsSL --max-time 15 "https://api.github.com/repos/ava-labs/avalanche-cli/releases/latest" 2>/dev/null | jq -r '.tag_name // empty' || true)"
+  fi
+  [[ -n "$tag" && "$tag" != "null" ]] || die "Could not resolve avalanche-cli release"
+  ver="${tag#v}"
+  asset="avalanche-cli_${ver}_linux_${arch_cli}.tar.gz"
+  tmp="$(mktemp -d)"
+  if [[ "$DRY_RUN" == "1" ]]; then
+    log "[dry-run] would download ${asset} and install avalanche-cli ${tag} to /usr/local/bin/avalanche"
+  else
+    log "Downloading avalanche-cli ${tag} (${arch_cli})"
+    curl -fsSL -o "${tmp}/${asset}" "https://github.com/ava-labs/avalanche-cli/releases/download/${tag}/${asset}"
+    curl -fsSL -o "${tmp}/checksums.txt" "https://github.com/ava-labs/avalanche-cli/releases/download/${tag}/avalanche-cli_${ver}_checksums.txt" || true
+    if [[ -s "${tmp}/checksums.txt" ]]; then
+      (cd "$tmp" && grep " ${asset}\|  ${asset}\|\*${asset}" checksums.txt | sha256sum -c -) || true
+    fi
+    tar -xzf "${tmp}/${asset}" -C "$tmp"
+    local bin
+    bin="$(find "$tmp" -type f -name avalanche | head -1)"
+    [[ -n "$bin" ]] || die "avalanche binary not found in ${asset}"
+    install -m 0755 "$bin" /usr/local/bin/avalanche
+    ok "Installed $(/usr/local/bin/avalanche --version 2>/dev/null | head -1)"
+    rm -rf "$tmp"
+  fi
   cat <<EOF
-L1 validator onboarding is environment-specific (Avalanche CLI + P-Chain AVAX fees).
-Follow docs/JOIN-VALIDATOR.md:
-  https://github.com/${REPO}/blob/main/docs/JOIN-VALIDATOR.md
-Quick reference:
+Avalanche CLI ready. Next steps (see docs/JOIN-VALIDATOR.md):
   avalanche blockchain create avax-l1-dvpn --evm --genesis ./chain/genesis.json
-  avalanche blockchain deploy avax-l1-dvpn --fuji   # or --local
+  avalanche blockchain deploy avax-l1-dvpn --fuji      # or --local for devnet
   avalanche blockchain join avax-l1-dvpn --fuji --node-id <NodeID-...>
   avalanche blockchain addValidator avax-l1-dvpn --fuji --node-id <NodeID-...> --balance 1
+Prerequisites: AVAX on P-Chain for ACP-77 continuous fees, public TCP 9651, separate validator keys.
 EOF
 }
 

@@ -2,7 +2,7 @@
 
 Dokumen ini menjelaskan penggunaan CLI `dvpn-client` (dan library Rust `dvpn-client`) untuk menemukan node, memeriksa tier wallet, melakukan handshake Hybrid PQ, dan menghasilkan profil WireGuard 1/2/3-hop.
 
-> **Status jujur:** `dvpn-client` sudah mengimplementasikan discovery, handshake hybrid PQ (X25519 + ML-KEM-768 + ML-DSA-65), rendering config WireGuard, **lock escrow on-chain otomatis** (USDC approve + `EscrowVault.lockEscrow` / native DVPN), menulis profil WireGuard ke `--out-dir`, signing voucher EIP-712, dan API library untuk usage/rekey/disconnect. Yang **belum otomatis di CLI**: apply `wg-quick`, loop voucher, dan submit settlement. Detail ada di [Batasan CLI](#10-batasan-cli-saat-ini).
+> **Status jujur:** `dvpn-client` sudah mengimplementasikan discovery, handshake hybrid PQ (X25519 + ML-KEM-768 + ML-DSA-65), rendering config WireGuard, **lock escrow on-chain otomatis** (USDC approve + `EscrowVault.lockEscrow` / native DVPN), menulis profil WireGuard ke `--out-dir`, signing voucher EIP-712, dan API library untuk usage/rekey/disconnect. Yang **belum otomatis di CLI**: apply `wg-quick`, loop voucher, dan submit settlement. Detail ada di [Batasan CLI](#13-batasan-cli-saat-ini).
 
 ---
 
@@ -18,7 +18,7 @@ sudo ./setup.sh client --dry-run -y
 ### Unduh release (Linux x86_64 / aarch64)
 
 ```bash
-VER=v0.4.0
+VER=v0.5.0
 ARCH=linux-x86_64   # atau linux-aarch64
 curl -LO "https://github.com/kampred99/avax-l1-vpn/releases/download/${VER}/avax-l1-dvpn-${VER}-${ARCH}.tar.gz"
 curl -LO "https://github.com/kampred99/avax-l1-vpn/releases/download/${VER}/avax-l1-dvpn-${VER}-${ARCH}.tar.gz.sha256"
@@ -306,7 +306,44 @@ dvpn-client settle --rpc http://127.0.0.1:8545 \
 - Setelah `finalizeBatch`, reward masuk ke `RewardsDistributor.claimable` (90% provider, 3% validator, 2% security, ~5% treasury) dan bisa ditarik dengan `claimRewards(token)` (lihat library `RpcClient::claim_rewards`).
 - Daemon belum menjalankan `settle` otomatis; jalankan via cron/systemd timer atau operator script.
 
-## 9. Troubleshooting
+## 9. `policy` — Verifikasi Attestation Exit Policy (Merkle Allowlist)
+
+```bash
+dvpn-client policy --nodes http://node:8443 --domains example.com,docs.example.com
+```
+
+Jika node dijalankan dengan `--policy-domains-file domains.txt`, node menandatangani Merkle root daftar domain yang diizinkan dengan kunci ML-DSA-65-nya dan mengiklankannya di `/v1/info.policy`. Client memverifikasi:
+1. `SHA-256(node_mldsa65_pub) == pq_identity_hash`
+2. Signature ML-DSA-65 atas `avax-l1-dvpn:policy:v1:<merkle_root>`
+3. Untuk tiap `--domains`, ambil proof dari `GET /v1/policy/proof?domain=...` dan verifikasi terhadap root.
+
+Ini MVP attestation ala VPN0 (signed policy + Merkle membership), **bukan ZK proof**; enforcement tetap di firewall CIDR/SMTP/isolasi node (lihat `--egress-allow-cidr`).
+
+## 10. `cover` — Cover Traffic (opt-in privacy mode)
+
+```bash
+# setelah tunnel aktif (node dengan --chaff-port 9):
+dvpn-client cover --target 10.66.0.1:9 --pps 20 --size 1100 --duration-secs 0
+```
+
+Mengirim paket UDP berukuran tetap dengan laju tetap melalui tunnel ke chaff sink node (dibuang tanpa respons). Catatan: chaff dihitung dalam metering byte WireGuard dan tetap perlu voucher; mode ini menambah trafik sampul, bukan menjamin constant-rate penuh terhadap pengamat global.
+
+## 11. `report` & `reputation` — Reputasi On-Chain (quorum attestor)
+
+```bash
+# Attestor (diizinkan owner ProviderReputation) mengukur node lalu submit laporan:
+export DVPN_ATTESTOR_KEY=0x...
+dvpn-client report --nodes http://node:8443 --rpc http://127.0.0.1:8545 \
+  --reputation 0x... --epoch 1 --rounds 3
+
+# Query reputasi agregat:
+dvpn-client reputation --rpc http://127.0.0.1:8545 \
+  --reputation 0x... --provider 0x<operator>
+```
+
+Kontrak `ProviderReputation` mengumpulkan laporan per `(provider, epoch)`; setelah quorum tercapai dihitung `scoreBps` (0..10000) = `70% × successBps + bonus latensi` (≤20 ms 3000, ≤50 ms 2000, ≤100 ms 1000). Epoch harus naik; laporan duplikat/stale ditolak. Ini quorum-attestor MVP (bukan VRF penuh).
+
+## 12. Troubleshooting
 
 | Error | Arti / solusi |
 |---|---|
@@ -334,13 +371,13 @@ dvpn-client settle --rpc http://127.0.0.1:8545 \
 
 ---
 
-## 10. Batasan CLI Saat Ini
+## 13. Batasan CLI Saat Ini
 
 1. **Auto lock escrow sudah ada**, tetapi node belum memverifikasi escrow on-chain sebelum melayani sesi; escrow tetap terkunci on-chain dan bisa di-refund setelah `expiresAt` (permissionless, non-pausable) bila sesi gagal.
    - CLI `connect` bersifat one-shot; untuk sesi panjang gunakan library dan loop `rekey_hop` (node menolak voucher saat PSK melewati `--max-psk-age`, default 300 detik).
-2. `connect` hanya mencetak/menulis profil WireGuard; belum menerapkan `wg-quick up` dan belum menjalankan loop voucher/settlement otomatis (pakai library Rust + `dvpn-client settle`).
+2. `connect` hanya mencetak/menulis profil WireGuard; belum menerapkan `wg-quick up` dan belum menjalankan loop voucher/settlement otomatis (pakai library Rust + `dvpn-client settle` + `dvpn-client cover`).
 3. Belum ada dukungan wallet on-chain langsung (EOA/Safe/Quill) selain private key EOA legacy tx; `gen-signer` hanya membuat kunci ephemeral. Verifikasi on-chain memakai `cast`/library.
 4. `--pq-required=true` adalah default; jangan dimatikan untuk penggunaan nyata. Perlindungan post-quantum **on-chain** (Quill ML-DSA precompile) tetap `UPSTREAM DEPENDENCY`.
 5. `--lock-duration` harus di rentang 300..2,592,000 detik; kontrak menolak di luar itu. Jangan gunakan private key payer utama di VPS; gunakan wallet terpisah/env.
 6. Belum ada package desktop/mobile; shared core Rust (`dvpn-pqc`, `dvpn-voucher`, dll.) siap dipakai via FFI di fase berikutnya.
-7. Backlog riset yang belum diimplementasikan: mode cover-traffic/constant-rate, attestation ZK ala VPN0, reputasi on-chain/VRF penuh, verifikasi formal ProVerif/Tamarin, dan desentralisasi validator L1 (lihat `docs/RESEARCH-ARXIV.md`).
+7. Sudah ada MVP cover traffic (`cover`), signed policy Merkle (`policy`), reputasi quorum-attestor on-chain (`report`/`reputation`), model formal TLA+/TLC (`formal/`), dan installer validator (`setup.sh validator`). Yang masih riset penuh: constant-rate shaping penuh, ZK TLS attestation, VRF tanpa quorum, ProVerif/Tamarin, dan jaringan validator mainnet nyata (lihat `docs/RESEARCH-ARXIV.md`).

@@ -26,6 +26,8 @@ use dvpn_pqc::{ClientHello, NodeIdentity, ServerHello};
 use dvpn_voucher::{Claim, VoucherResult};
 use dvpn_wireguard::Backend;
 
+pub mod policy;
+
 pub const MAX_BATCH_SIZE: usize = 64;
 pub const MAX_REQUEST_BYTES: usize = 1 << 20; // 1 MiB DoS cap
 pub const PRICING_VERSION: u16 = 1;
@@ -92,6 +94,8 @@ pub struct NodeInfoResponse {
     pub pq_suite: String,
     pub pq_identity_hash: String,
     pub rates: Vec<TokenRate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<policy::PolicyInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -208,6 +212,7 @@ pub struct Server {
     rate_burst: f64,
     rate_refill_per_sec: f64,
     handshake_sem: Arc<Semaphore>,
+    policy_manifest: Option<policy::PolicyManifest>,
 }
 
 impl Server {
@@ -233,7 +238,19 @@ impl Server {
             rate_burst: 120.0,
             rate_refill_per_sec: 2.0,
             handshake_sem: Arc::new(Semaphore::new(32)),
+            policy_manifest: None,
         }
+    }
+
+    /// Configures (or clears) the signed Merkle domain allowlist policy.
+    pub fn set_policy_domains(&mut self, domains: Option<&[String]>) -> Result<(), String> {
+        self.policy_manifest = match domains {
+            Some(list) if !list.is_empty() => {
+                Some(policy::create_policy_manifest(&self.identity, list)?)
+            }
+            _ => None,
+        };
+        Ok(())
     }
 
     /// Override per-IP token-bucket burst/refill (mainly for tests or stricter deployments).
@@ -324,6 +341,7 @@ impl Server {
         Router::new()
             .route("/v1/info", get(handle_info))
             .route("/v1/probe", get(handle_probe))
+            .route("/v1/policy/proof", get(handle_policy_proof))
             .route("/v1/session/connect", post(handle_connect))
             .route("/v1/session/rekey", post(handle_rekey))
             .route("/v1/session/usage", post(handle_usage))
@@ -502,6 +520,7 @@ async fn handle_info(State(s): State<Arc<Server>>) -> Response {
             pq_suite: dvpn_pqc::SUITE_HYBRID_X25519_MLKEM768.to_string(),
             pq_identity_hash: format!("0x{}", hex::encode(id_hash)),
             rates,
+            policy: s.policy_manifest.as_ref().map(|m| m.info.clone()),
         },
     )
 }
@@ -527,6 +546,31 @@ async fn handle_probe(State(s): State<Arc<Server>>, Query(q): Query<ProbeQuery>)
     match s.identity.sign_probe(&nonce, now_unix()) {
         Ok(resp) => write_json(StatusCode::OK, &resp),
         Err(e) => write_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct PolicyProofQuery {
+    domain: String,
+}
+
+async fn handle_policy_proof(
+    State(s): State<Arc<Server>>,
+    Query(q): Query<PolicyProofQuery>,
+) -> Response {
+    let Some(manifest) = &s.policy_manifest else {
+        return write_err(
+            StatusCode::NOT_FOUND,
+            "no exit policy configured on this node",
+        );
+    };
+    let domain = match policy::normalize_domain(&q.domain) {
+        Ok(d) => d,
+        Err(e) => return write_err(StatusCode::BAD_REQUEST, e),
+    };
+    match policy::generate_domain_proof(&manifest.domains, &domain) {
+        Ok(proof) => write_json(StatusCode::OK, &proof),
+        Err(e) => write_err(StatusCode::NOT_FOUND, e),
     }
 }
 

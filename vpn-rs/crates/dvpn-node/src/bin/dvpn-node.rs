@@ -53,6 +53,9 @@ struct Args {
     /// Optional comma-separated destination CIDR blocklist for exit nodes
     #[arg(long, value_delimiter = ',')]
     egress_block_cidr: Vec<String>,
+    /// Optional file with allowed exit domains (one per line) for signed Merkle policy attestation
+    #[arg(long)]
+    policy_domains_file: Option<String>,
     /// Directory for persisted ML-DSA-65 identity & WireGuard keys
     #[arg(long, default_value = "dvpn-node-data")]
     keys_dir: String,
@@ -74,6 +77,9 @@ struct Args {
     /// Print egress anti-abuse nftables rules and exit
     #[arg(long, num_args = 0..=1, default_missing_value = "true", default_value_t = false, action = clap::ArgAction::Set)]
     print_nftables: bool,
+    /// UDP port for discard/chaff sink (0 = disabled; chaff is still metered)
+    #[arg(long, default_value_t = 0)]
+    chaff_port: u16,
     /// Initialize/reload persisted node keys, print identity JSON and exit
     #[arg(long, num_args = 0..=1, default_missing_value = "true", default_value_t = false, action = clap::ArgAction::Set)]
     init_keys: bool,
@@ -191,7 +197,7 @@ async fn main() {
         },
     );
 
-    let srv = Server::new(
+    let mut srv = Server::new(
         Config {
             chain_id: args.chain_id,
             settlement_addr,
@@ -214,6 +220,26 @@ async fn main() {
         id,
         backend,
     );
+
+    if let Some(path) = &args.policy_domains_file {
+        let content = match std::fs::read_to_string(path) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("read --policy-domains-file {path}: {e}");
+                std::process::exit(1);
+            }
+        };
+        let domains: Vec<String> = content
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(str::to_string)
+            .collect();
+        if let Err(e) = srv.set_policy_domains(Some(&domains)) {
+            eprintln!("invalid policy domains file {path}: {e}");
+            std::process::exit(1);
+        }
+    }
 
     let id_hash = srv.identity().identity_hash();
     eprintln!(
@@ -243,6 +269,24 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    if args.chaff_port > 0 {
+        let bind = format!("0.0.0.0:{}", args.chaff_port);
+        match tokio::net::UdpSocket::bind(&bind).await {
+            Ok(sock) => {
+                eprintln!("chaff sink listening on udp://{bind}");
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    loop {
+                        let _ = sock.recv_from(&mut buf).await;
+                    }
+                });
+            }
+            Err(e) => {
+                eprintln!("bind chaff sink {bind} failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     let srv = Arc::new(srv);
     let app = srv.handler();
     let service = app.into_make_service_with_connect_info::<std::net::SocketAddr>();

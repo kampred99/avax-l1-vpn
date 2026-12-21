@@ -240,6 +240,44 @@ pub fn encode_claim_rewards_data(token: [u8; 20]) -> Vec<u8> {
     data
 }
 
+/// ABI-encodes `submitReport(address,uint64,uint32,uint32,uint32)`.
+pub fn encode_submit_report_data(
+    provider: [u8; 20],
+    epoch: u64,
+    latency_ms_avg: u32,
+    success_bps: u32,
+    probe_count: u32,
+) -> Vec<u8> {
+    let mut data = Vec::with_capacity(4 + 5 * 32);
+    data.extend_from_slice(&selector(
+        "submitReport(address,uint64,uint32,uint32,uint32)",
+    ));
+    data.extend_from_slice(&address_word(provider));
+    data.extend_from_slice(&word_u64(epoch));
+    data.extend_from_slice(&word_u64(u64::from(latency_ms_avg)));
+    data.extend_from_slice(&word_u64(u64::from(success_bps)));
+    data.extend_from_slice(&word_u64(u64::from(probe_count)));
+    data
+}
+
+/// ABI-encodes `getReputation(address)` view call.
+pub fn encode_get_reputation_data(provider: [u8; 20]) -> Vec<u8> {
+    let mut data = Vec::with_capacity(4 + 32);
+    data.extend_from_slice(&selector("getReputation(address)"));
+    data.extend_from_slice(&address_word(provider));
+    data
+}
+
+/// Decoded `ProviderReputation.Reputation`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReputationRecord {
+    pub score_bps: u64,
+    pub avg_latency_ms: u32,
+    pub success_bps: u32,
+    pub updated_at: u64,
+    pub epoch: u64,
+}
+
 /// Signs a legacy EIP-155 transaction and returns its RLP-encoded raw bytes.
 #[allow(clippy::too_many_arguments)]
 pub fn sign_legacy_tx(
@@ -541,6 +579,57 @@ impl RpcClient {
         let escrow_id = self.escrow_id(escrow_addr, circuit_hash).await?;
         Ok((tx_hash, escrow_id))
     }
+
+    /// Submits a signed-probe reputation report to `ProviderReputation`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn submit_reputation_report(
+        &self,
+        attestor: &SigningKey,
+        contract_addr: [u8; 20],
+        provider: [u8; 20],
+        epoch: u64,
+        latency_ms_avg: u32,
+        success_bps: u32,
+        probe_count: u32,
+    ) -> Result<String, String> {
+        let data =
+            encode_submit_report_data(provider, epoch, latency_ms_avg, success_bps, probe_count);
+        self.send_transaction(attestor, contract_addr, &BigUint::default(), data)
+            .await
+    }
+
+    /// Reads aggregate `ProviderReputation.getReputation(provider)`.
+    pub async fn get_reputation(
+        &self,
+        contract_addr: [u8; 20],
+        provider: [u8; 20],
+    ) -> Result<ReputationRecord, String> {
+        let data = encode_get_reputation_data(provider);
+        let res = self
+            .eth_call(&format_address(&contract_addr), &data)
+            .await?;
+        if res.len() != 5 * 32 {
+            return Err(format!("unexpected getReputation length {}", res.len()));
+        }
+        let word = |i: usize| BigUint::from_bytes_be(&res[i * 32..(i + 1) * 32]);
+        Ok(ReputationRecord {
+            score_bps: word(0)
+                .try_into()
+                .map_err(|_| "scoreBps overflow".to_string())?,
+            avg_latency_ms: word(1)
+                .try_into()
+                .map_err(|_| "avgLatencyMs overflow".to_string())?,
+            success_bps: word(2)
+                .try_into()
+                .map_err(|_| "successBps overflow".to_string())?,
+            updated_at: word(3)
+                .try_into()
+                .map_err(|_| "updatedAt overflow".to_string())?,
+            epoch: word(4)
+                .try_into()
+                .map_err(|_| "epoch overflow".to_string())?,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -566,6 +655,15 @@ mod tests {
         assert_eq!(lock.len(), 4 + 7 * 32 + (1 + 1) * 32 + (1 + 1) * 32);
         let escrow = encode_escrow_by_circuit_data([7u8; 32]);
         assert_eq!(&escrow[..4], &[0x29, 0x8b, 0xaf, 0xe6]);
+    }
+
+    #[test]
+    fn reputation_selectors_and_encoding() {
+        let data = encode_submit_report_data([0x22; 20], 7, 25, 9500, 3);
+        assert_eq!(&data[..4], &[0xfc, 0x0d, 0x42, 0x4e]);
+        assert_eq!(data.len(), 4 + 5 * 32);
+        let view = encode_get_reputation_data([0x22; 20]);
+        assert_eq!(view.len(), 4 + 32);
     }
 
     #[test]

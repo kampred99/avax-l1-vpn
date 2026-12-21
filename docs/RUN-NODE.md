@@ -29,7 +29,7 @@ Node operator (`ENTRY`, `MIDDLE`, `EXIT`, atau `ALL`) menyediakan kontrol plane 
 
 ```bash
 # x86_64; ganti ke linux-aarch64 pada mesin ARM64
-VER=v0.4.0
+VER=v0.5.0
 ARCH=linux-x86_64
 curl -LO "https://github.com/kampred99/avax-l1-vpn/releases/download/${VER}/avax-l1-dvpn-${VER}-${ARCH}.tar.gz"
 curl -LO "https://github.com/kampred99/avax-l1-vpn/releases/download/${VER}/avax-l1-dvpn-${VER}-${ARCH}.tar.gz.sha256"
@@ -49,7 +49,7 @@ Dari root repo (atau unduh `setup.sh` dari release):
 
 ```bash
 sudo ./setup.sh node \
-  --version v0.4.0 \
+  --version v0.5.0 \
   --settlement 0xa513E6E4b8f2a923D98304ec87F64353C4D5C853 \
   --operator 0x70997970C51812dc3A010C7d01b50e0d17dc79C8 \
   --usdc 0x5FbDB2315678afecb367f032d93F642f64180aa3 \
@@ -219,6 +219,8 @@ sudo systemctl enable --now dvpn-node
 | `--wg-subnet` | `10.66.0.0/16` | Subnet klien untuk masquerade nftables |
 | `--egress-allow-cidr` | — | (Opsional, bisa diulang/comma) Restricted exit: hanya izinkan CIDR tujuan ini; IPv6 drop bila tidak ada CIDR v6 |
 | `--egress-block-cidr` | — | (Opsional) Blokir CIDR tujuan tambahan |
+| `--chaff-port` | `0` | Port UDP chaff sink (0=off); paket chaff dibuang tanpa respons dan tetap terhitung metering |
+| `--policy-domains-file` | — | File daftar domain (satu per baris) untuk signed Merkle exit-policy di `/v1/info.policy` |
 | `--max-psk-age` | `300` | Tolak voucher jika PSK belum di-rekey melewati batas detik ini (`0` = off) |
 | `--batches-token` | env `DVPN_BATCHES_TOKEN` | Bearer token untuk `GET /v1/batches` (wajib; endpoint terkunci bila kosong) |
 | `--init-keys` | `false` | Inisialisasi/muat kunci, cetak JSON identitas, lalu keluar |
@@ -342,6 +344,14 @@ cast send $REGISTRY "setTokenPricing(address,uint256,uint256,bool)" \
     --provider-private-key "$DVPN_PROVIDER_KEY" --finalize-batch 0x<batchId>
   ```
   `settle` mengonversi `VoucherJSON` → `VoucherClaim[]` (maks 64/chunk), memverifikasi provider cocok dengan key, dan mendukung `--jitter-ms` untuk mengurangi korelasi timing.
+
+### 6.5 Reputasi provider (quorum attestor)
+
+Deploy script juga men-deploy `ProviderReputation` (quorum default 2, env `REPUTATION_QUORUM`). Owner menambahkan attestor:
+```bash
+cast send $REPUTATION "setAttestor(address,bool)" <ATTESTOR_ADDR> true --rpc-url $RPC_URL --private-key $OWNER_KEY
+```
+Attestor menjalankan `DVPN_ATTESTOR_KEY=0x... dvpn-client report --nodes https://node:8443 --rpc $RPC_URL --reputation $REPUTATION --epoch 1 --rounds 3`. Setelah quorum, `dvpn-client reputation --rpc $RPC_URL --reputation $REPUTATION --provider <OPERATOR>` menampilkan `scoreBps`/latensi/success. Ini MVP quorum-attestor (bukan VRF penuh).
 - Payout: `90%` operator (ke `claimable[provider][token]`), `3%` validator pool, `2%` security pool, sisanya (`5%`, termasuk sisa pembulatan) treasury. Provider menarik via `RewardsDistributor.claimRewards(token)`.
 - Unstake: `requestUnstake(amount)` lalu tunggu `UNBOND_DELAY` (7 hari) sebelum `withdrawUnstaked()`.
 
@@ -379,7 +389,7 @@ Yang masih terbatas:
 3. **Belum ada verifikasi escrow on-chain di daemon:** node memverifikasi voucher EIP-712, belum mengecek `EscrowVault.lockEscrow` sebelum melayani sesi (integrasi fase berikutnya).
 4. **Forwarding multi-hop/exit NAT manual:** untuk Exit Node, `setup.sh` mengaktifkan `ip_forward` + nftables; routing antar-hop 2/3-hop belum diotomatisasi.
 5. **Belum ada enkripsi at-rest/HSM untuk kunci node:** file kunci dilindungi `0600` di `--keys-dir`; gunakan disk terenkripsi/backup aman.
-6. **Backlog riset:** probe liveness bersertifikat ML-DSA + skor latensi sudah ada (`dvpn-client probe`), tetapi reputasi on-chain/VRF penuh, mode cover-traffic/constant-rate, attestation ZK ala VPN0, dan verifikasi formal ProVerif/Tamarin belum diimplementasikan (lihat `docs/RESEARCH-ARXIV.md`).
+6. **Backlog riset yang tersisa:** MVP sudah ada untuk probe + reputasi quorum-attestor on-chain (`ProviderReputation`), chaff cover traffic (`dvpn-client cover`), signed Merkle policy (`--policy-domains-file`), model TLA+/TLC (`formal/`), dan installer validator (`setup.sh validator`). Yang belum penuh: constant-rate shaping, ZK TLS attestation, VRF tanpa quorum, ProVerif/Tamarin, dan desentralisasi validator mainnet nyata.
 7. **Avalanche Quill (ML-DSA on-chain)** masih `UPSTREAM DEPENDENCY`; EOA ECDSA low-S sudah didukung dan diuji.
 
 Kontribusi perbaikan dipersilakan lewat branch/PR di [github.com/kampred99/avax-l1-vpn](https://github.com/kampred99/avax-l1-vpn).

@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 use num_bigint::BigUint;
 
 use dvpn_chain::{RpcClient, WalletTier};
-use dvpn_client::{HopTarget, connect_circuit, fetch_node_info, probe_node};
+use dvpn_client::{HopTarget, connect_circuit, fetch_node_info, probe_node, run_cover_traffic};
 use dvpn_node::{VoucherJson, decode_voucher_json, parse_bytes32_hex};
 use dvpn_voucher::{
     NATIVE_DVPN_ADDRESS, format_address, generate_signer_key, keccak256, parse_address_hex,
@@ -42,6 +42,15 @@ enum Commands {
         /// Output JSON
         #[arg(long, num_args = 0..=1, default_missing_value = "true", default_value_t = false, action = clap::ArgAction::Set)]
         json: bool,
+    },
+    /// Verify signed exit-policy Merkle attestation and optional domain proofs
+    Policy {
+        /// Comma-separated node control URLs
+        #[arg(long, default_value = "http://127.0.0.1:8443")]
+        nodes: String,
+        /// Comma-separated domains to verify membership proofs for
+        #[arg(long)]
+        domains: Option<String>,
     },
     /// Inspect honest wallet security tier (EOA vs ERC-1271)
     WalletTier {
@@ -91,6 +100,54 @@ enum Commands {
         #[arg(long)]
         out_dir: Option<String>,
     },
+    /// Probe node(s) and submit signed-probe reputation reports on-chain (attestor)
+    Report {
+        /// Comma-separated node control URLs
+        #[arg(long, default_value = "http://127.0.0.1:8443")]
+        nodes: String,
+        /// L1 JSON-RPC URL
+        #[arg(long, default_value = "http://127.0.0.1:8545")]
+        rpc: String,
+        /// ProviderReputation contract address
+        #[arg(long)]
+        reputation: String,
+        /// Attestor private key (or env DVPN_ATTESTOR_KEY)
+        #[arg(long)]
+        attestor_private_key: Option<String>,
+        /// Reputation epoch (must be strictly increasing per provider)
+        #[arg(long)]
+        epoch: u64,
+        /// Probe rounds per node
+        #[arg(long, default_value_t = 3)]
+        rounds: usize,
+    },
+    /// Query aggregate provider reputation from ProviderReputation contract
+    Reputation {
+        /// L1 JSON-RPC URL
+        #[arg(long, default_value = "http://127.0.0.1:8545")]
+        rpc: String,
+        /// ProviderReputation contract address
+        #[arg(long)]
+        reputation: String,
+        /// Provider operator EVM address
+        #[arg(long)]
+        provider: String,
+    },
+    /// Send fixed-size cover-traffic UDP chaff through an active tunnel (opt-in privacy mode)
+    Cover {
+        /// Destination inside the tunnel (e.g. node chaff sink gateway:port)
+        #[arg(long, default_value = "10.66.0.1:9")]
+        target: String,
+        /// Packets per second
+        #[arg(long, default_value_t = 20)]
+        pps: u32,
+        /// UDP payload size in bytes (64..=65507)
+        #[arg(long, default_value_t = 1100)]
+        size: usize,
+        /// Run duration in seconds (0 = until Ctrl-C)
+        #[arg(long, default_value_t = 0)]
+        duration_secs: u64,
+    },
     /// Submit queued voucher batches to Settlement.sol and/or finalize after dispute window
     Settle {
         /// Node /v1/batches URL
@@ -135,6 +192,7 @@ async fn main() {
             rounds,
             json,
         } => cmd_probe(&nodes, rounds, json).await,
+        Commands::Policy { nodes, domains } => cmd_policy(&nodes, domains.as_deref()).await,
         Commands::WalletTier { rpc, address } => cmd_wallet_tier(&rpc, &address).await,
         Commands::Connect {
             nodes,
@@ -166,6 +224,35 @@ async fn main() {
             )
             .await
         }
+        Commands::Report {
+            nodes,
+            rpc,
+            reputation,
+            attestor_private_key,
+            epoch,
+            rounds,
+        } => {
+            cmd_report(
+                &nodes,
+                &rpc,
+                &reputation,
+                attestor_private_key.as_deref(),
+                epoch,
+                rounds,
+            )
+            .await
+        }
+        Commands::Reputation {
+            rpc,
+            reputation,
+            provider,
+        } => cmd_reputation(&rpc, &reputation, &provider).await,
+        Commands::Cover {
+            target,
+            pps,
+            size,
+            duration_secs,
+        } => cmd_cover(&target, pps, size, duration_secs).await,
         Commands::Settle {
             batches_url,
             batches_token,
@@ -189,6 +276,155 @@ async fn main() {
             .await
         }
         Commands::GenSigner => cmd_gen_signer(),
+    }
+}
+
+async fn cmd_report(
+    nodes_csv: &str,
+    rpc_url: &str,
+    reputation_hex: &str,
+    attestor_key: Option<&str>,
+    epoch: u64,
+    rounds: usize,
+) {
+    let contract_addr = match parse_address_hex(reputation_hex) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("invalid --reputation: {e}");
+            std::process::exit(1);
+        }
+    };
+    let key_hex = attestor_key
+        .map(|s| s.to_string())
+        .or_else(|| std::env::var("DVPN_ATTESTOR_KEY").ok());
+    let Some(key_hex) = key_hex else {
+        eprintln!("--attestor-private-key or DVPN_ATTESTOR_KEY is required");
+        std::process::exit(1);
+    };
+    let (attestor_key, _) = match parse_private_key_hex(&key_hex) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("invalid attestor private key: {e}");
+            std::process::exit(1);
+        }
+    };
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("http client");
+    let rpc = RpcClient::new(rpc_url);
+    let mut had_error = false;
+    for raw in nodes_csv.split(',') {
+        let u = raw.trim();
+        if u.is_empty() {
+            continue;
+        }
+        let report = match probe_node(&http, u, None, rounds).await {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[ERROR] {u}: {e}");
+                had_error = true;
+                continue;
+            }
+        };
+        let provider = match parse_address_hex(&report.operator) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[ERROR] {u}: invalid operator address: {e}");
+                had_error = true;
+                continue;
+            }
+        };
+        let latency_ms = ((report.latency_ms_avg).ceil() as u32).max(1);
+        let success_bps =
+            (((report.successes as f64) / (report.rounds as f64)) * 10_000.0).round() as u32;
+        match rpc
+            .submit_reputation_report(
+                &attestor_key,
+                contract_addr,
+                provider,
+                epoch,
+                latency_ms,
+                success_bps,
+                report.rounds as u32,
+            )
+            .await
+        {
+            Ok(tx) => println!(
+                "Reported provider {} epoch={} latency={}ms success={}bps probes={} tx={tx}",
+                report.operator, epoch, latency_ms, success_bps, report.rounds
+            ),
+            Err(e) => {
+                eprintln!("[ERROR] report {}: {e}", report.operator);
+                had_error = true;
+            }
+        }
+    }
+    if had_error {
+        std::process::exit(1);
+    }
+}
+
+async fn cmd_reputation(rpc_url: &str, reputation_hex: &str, provider_hex: &str) {
+    let contract_addr = match parse_address_hex(reputation_hex) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("invalid --reputation: {e}");
+            std::process::exit(1);
+        }
+    };
+    let provider = match parse_address_hex(provider_hex) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("invalid --provider: {e}");
+            std::process::exit(1);
+        }
+    };
+    let rpc = RpcClient::new(rpc_url);
+    match rpc.get_reputation(contract_addr, provider).await {
+        Ok(rec) => println!(
+            "provider={} scoreBps={} avgLatencyMs={} successBps={} epoch={} updatedAt={}",
+            format_address(&provider),
+            rec.score_bps,
+            rec.avg_latency_ms,
+            rec.success_bps,
+            rec.epoch,
+            rec.updated_at
+        ),
+        Err(e) => {
+            eprintln!("getReputation failed: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+async fn cmd_cover(target: &str, pps: u32, size: usize, duration_secs: u64) {
+    let target_addr: std::net::SocketAddr = match target.parse() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("invalid --target {target:?}: {e}");
+            std::process::exit(1);
+        }
+    };
+    let max_packets = if duration_secs == 0 {
+        None
+    } else {
+        Some(pps as u64 * duration_secs)
+    };
+    eprintln!(
+        "Sending cover traffic to {target_addr} at {pps} pps, {size} bytes/packet{}",
+        if duration_secs > 0 {
+            format!(" for {duration_secs}s")
+        } else {
+            String::new()
+        }
+    );
+    match run_cover_traffic(target_addr, pps, size, max_packets).await {
+        Ok(sent) => println!("Sent {sent} cover packets"),
+        Err(e) => {
+            eprintln!("cover traffic failed: {e}");
+            std::process::exit(1);
+        }
     }
 }
 
@@ -419,6 +655,85 @@ async fn cmd_probe(nodes_csv: &str, rounds: usize, json_out: bool) {
             "{}",
             serde_json::to_string_pretty(&reports).unwrap_or_else(|_| "[]".to_string())
         );
+    }
+    if had_error {
+        std::process::exit(1);
+    }
+}
+
+async fn cmd_policy(nodes_csv: &str, domains_csv: Option<&str>) {
+    use dvpn_node::policy::{DomainProof, verify_domain_proof, verify_policy_attestation};
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("http client");
+    let mut had_error = false;
+    for raw in nodes_csv.split(',') {
+        let u = raw.trim().trim_end_matches('/');
+        if u.is_empty() {
+            continue;
+        }
+        let info = match fetch_node_info(&http, u).await {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[ERROR] {u}: {e}");
+                had_error = true;
+                continue;
+            }
+        };
+        let Some(policy) = info.policy.as_ref() else {
+            println!("{u}: no exit policy advertised");
+            continue;
+        };
+        match verify_policy_attestation(&info.pq_identity_hash, policy) {
+            Ok(()) => println!(
+                "{u}: policy attestation OK (domains={}, root={})",
+                policy.domain_count, policy.domains_merkle_root
+            ),
+            Err(e) => {
+                eprintln!("[ERROR] {u}: policy attestation failed: {e}");
+                had_error = true;
+                continue;
+            }
+        }
+        if let Some(domains) = domains_csv {
+            for d in domains.split(',').map(str::trim).filter(|d| !d.is_empty()) {
+                let url = format!("{u}/v1/policy/proof?domain={d}");
+                match http.get(&url).send().await {
+                    Ok(resp) => {
+                        let status = resp.status();
+                        let body = resp.bytes().await.unwrap_or_default();
+                        if status != reqwest::StatusCode::OK {
+                            eprintln!(
+                                "[ERROR] {u} domain {d}: HTTP {} {}",
+                                status.as_u16(),
+                                String::from_utf8_lossy(&body).trim()
+                            );
+                            had_error = true;
+                            continue;
+                        }
+                        match serde_json::from_slice::<DomainProof>(&body) {
+                            Ok(proof) => {
+                                if verify_domain_proof(&proof, &policy.domains_merkle_root) {
+                                    println!("{u}: domain {d} proof OK");
+                                } else {
+                                    eprintln!("[ERROR] {u}: domain {d} proof INVALID");
+                                    had_error = true;
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("[ERROR] {u}: decode proof for {d}: {e}");
+                                had_error = true;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[ERROR] {u}: proof request for {d}: {e}");
+                        had_error = true;
+                    }
+                }
+            }
+        }
     }
     if had_error {
         std::process::exit(1);

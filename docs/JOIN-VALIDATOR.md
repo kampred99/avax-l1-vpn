@@ -37,7 +37,14 @@ Pisahkan mesin/kunci proses bila memungkinkan. Jangan memakai kunci operator VPN
 
 ### 2.3 Install Avalanche CLI
 
-Unduh binary `avalanche` sesuai OS/arsitektur dari halaman release [ava-labs/avalanche-cli](https://github.com/ava-labs/avalanche-cli/releases), lalu:
+Cara termudah di VPS Linux (mengunduh release resmi + pasang ke `/usr/local/bin/avalanche`):
+
+```bash
+sudo ./setup.sh validator          # atau: sudo ./setup.sh validator --version v1.9.7
+./setup.sh validator --dry-run
+```
+
+Atau unduh manual dari [ava-labs/avalanche-cli](https://github.com/ava-labs/avalanche-cli/releases), lalu:
 
 ```bash
 avalanche --version
