@@ -1,4 +1,5 @@
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 use num_bigint::BigUint;
@@ -7,7 +8,7 @@ use dvpn_chain::{RpcClient, WalletTier};
 use dvpn_client::{HopTarget, connect_circuit, fetch_node_info};
 use dvpn_voucher::{
     NATIVE_DVPN_ADDRESS, format_address, generate_signer_key, keccak256, parse_address_hex,
-    signing_key_bytes,
+    parse_private_key_hex, signing_key_bytes,
 };
 
 #[derive(Parser)]
@@ -60,6 +61,21 @@ enum Commands {
         /// Reject classical-only fallback (Hybrid X25519+ML-KEM-768 required)
         #[arg(long, num_args = 0..=1, default_missing_value = "true", default_value_t = true, action = clap::ArgAction::Set)]
         pq_required: bool,
+        /// L1 JSON-RPC URL used for escrow locking
+        #[arg(long, default_value = "http://127.0.0.1:8545")]
+        rpc: String,
+        /// EscrowVault.sol address (required with --payer-private-key / DVPN_PAYER_KEY)
+        #[arg(long)]
+        escrow_vault: Option<String>,
+        /// Payer wallet private key (or env DVPN_PAYER_KEY); enables on-chain lockEscrow
+        #[arg(long)]
+        payer_private_key: Option<String>,
+        /// Escrow duration in seconds (contract range: 300..2592000)
+        #[arg(long, default_value_t = 3600)]
+        lock_duration: u64,
+        /// Directory to write generated WireGuard hop profile files
+        #[arg(long)]
+        out_dir: Option<String>,
     },
     /// Generate a fresh ephemeral sessionSigner keypair
     GenSigner,
@@ -79,6 +95,11 @@ async fn main() {
             usdc,
             hop_cap,
             pq_required,
+            rpc,
+            escrow_vault,
+            payer_private_key,
+            lock_duration,
+            out_dir,
         } => {
             cmd_connect(
                 &nodes,
@@ -88,6 +109,11 @@ async fn main() {
                 &usdc,
                 &hop_cap,
                 pq_required,
+                &rpc,
+                escrow_vault.as_deref(),
+                payer_private_key.as_deref(),
+                lock_duration,
+                out_dir.as_deref(),
             )
             .await
         }
@@ -147,6 +173,11 @@ async fn cmd_connect(
     usdc_hex: &str,
     hop_cap_str: &str,
     pq_required: bool,
+    rpc_url: &str,
+    escrow_vault_hex: Option<&str>,
+    payer_private_key: Option<&str>,
+    lock_duration: u64,
+    out_dir: Option<&str>,
 ) {
     let settlement_addr = match parse_address_hex(settlement_hex) {
         Ok(v) => v,
@@ -198,8 +229,102 @@ async fn cmd_connect(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let session_id =
+    let mut session_id =
         keccak256(&[format!("session-{nanos}-{}", hex::encode(signer_addr)).as_bytes()]);
+
+    let payer_key = payer_private_key
+        .map(|s| s.to_string())
+        .or_else(|| std::env::var("DVPN_PAYER_KEY").ok());
+    if let Some(key_hex) = payer_key {
+        let Some(escrow_hex) = escrow_vault_hex else {
+            eprintln!("--escrow-vault is required when locking escrow");
+            std::process::exit(1);
+        };
+        let escrow_addr = match parse_address_hex(escrow_hex) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("invalid --escrow-vault: {e}");
+                std::process::exit(1);
+            }
+        };
+        let (payer_key_obj, _) = match parse_private_key_hex(&key_hex) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("invalid payer private key: {e}");
+                std::process::exit(1);
+            }
+        };
+        if targets.is_empty() || targets.len() > 3 {
+            eprintln!("client: hop count must be 1, 2, or 3");
+            std::process::exit(1);
+        }
+        let http_client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .expect("http client");
+        let mut providers = Vec::new();
+        for t in &targets {
+            let info = match fetch_node_info(&http_client, &t.control_url).await {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("escrow preflight {} failed: {e}", t.control_url);
+                    std::process::exit(1);
+                }
+            };
+            match parse_address_hex(&info.operator) {
+                Ok(a) => providers.push(a),
+                Err(e) => {
+                    eprintln!("invalid node operator address {}: {e}", info.operator);
+                    std::process::exit(1);
+                }
+            }
+        }
+        let caps: Vec<BigUint> = targets.iter().map(|t| t.hop_max_amount.clone()).collect();
+        let mut quote_buf = Vec::new();
+        quote_buf.extend_from_slice(&token_addr);
+        for p in &providers {
+            quote_buf.extend_from_slice(p);
+        }
+        for c in &caps {
+            quote_buf.extend_from_slice(&c.to_bytes_be());
+        }
+        let quote_hash = keccak256(&[&quote_buf]);
+        session_id =
+            keccak256(&[format!("circuit-{nanos}-{}", hex::encode(signer_addr)).as_bytes()]);
+
+        let rpc_client = RpcClient::new(rpc_url);
+        eprintln!(
+            "Locking escrow on {rpc_url} (token={}, duration={}s)...",
+            format_address(&token_addr),
+            lock_duration
+        );
+        match rpc_client
+            .lock_escrow(
+                &payer_key_obj,
+                escrow_addr,
+                token_addr,
+                signer_addr,
+                session_id,
+                quote_hash,
+                &providers,
+                &caps,
+                lock_duration,
+            )
+            .await
+        {
+            Ok((tx_hash, escrow_id)) => {
+                println!("Escrow locked: escrowId={escrow_id} tx={tx_hash}");
+            }
+            Err(e) => {
+                eprintln!("lockEscrow failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        eprintln!(
+            "Note: --payer-private-key / DVPN_PAYER_KEY not set; skipping EscrowVault.lockEscrow (handshake only)."
+        );
+    }
 
     let sess = match connect_circuit(
         chain_id,
@@ -246,6 +371,26 @@ async fn cmd_connect(
             h.info.asn,
             h.wg_config_text
         );
+    }
+
+    if let Some(dir) = out_dir {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            eprintln!("failed to create --out-dir {dir}: {e}");
+            std::process::exit(1);
+        }
+        for (i, h) in sess.hops.iter().enumerate() {
+            let path = Path::new(dir).join(format!("dvpn-hop-{}.conf", i + 1));
+            if let Err(e) = std::fs::write(&path, &h.wg_config_text) {
+                eprintln!("failed to write {}: {e}", path.display());
+                std::process::exit(1);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            }
+            println!("Saved WireGuard profile: {}", path.display());
+        }
     }
 }
 

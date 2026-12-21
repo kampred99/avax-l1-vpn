@@ -13,8 +13,8 @@ use base64::Engine as _;
 use hkdf::Hkdf;
 use ml_dsa::{
     EncodedSignature, EncodedVerifyingKey, Generate as DsaGenerate, KeyExport as DsaKeyExport,
-    Keypair as DsaKeypair, MlDsa65, Signature as DsaSignature, Signer, SigningKey, Verifier,
-    VerifyingKey,
+    Keypair as DsaKeypair, MlDsa65, Seed as DsaSeed, Signature as DsaSignature, Signer, SigningKey,
+    Verifier, VerifyingKey,
 };
 use ml_kem::{
     Ciphertext, Decapsulate, DecapsulationKey, Encapsulate, EncapsulationKey, Kem,
@@ -77,6 +77,25 @@ impl NodeIdentity {
             signing_key: Arc::new(signing_key),
             public_key_bytes,
         })
+    }
+
+    /// Loads an ML-DSA-65 identity from a 32-byte deterministic seed.
+    pub fn from_seed(seed: &[u8; 32]) -> Self {
+        let seed_arr = DsaSeed::from(*seed);
+        let signing_key = SigningKey::<MlDsa65>::from_seed(&seed_arr);
+        let public_key_bytes = DsaKeyExport::to_bytes(&signing_key.verifying_key()).to_vec();
+        Self {
+            signing_key: Arc::new(signing_key),
+            public_key_bytes,
+        }
+    }
+
+    /// Exports the 32-byte ML-DSA-65 seed for persistence.
+    pub fn seed(&self) -> [u8; 32] {
+        let seed = DsaKeyExport::to_bytes(&*self.signing_key);
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&seed);
+        out
     }
 
     /// Raw ML-DSA-65 public key bytes.
@@ -343,6 +362,16 @@ mod tests {
             respond_hybrid(&node_id, &downgraded).unwrap_err(),
             PqcError::DowngradeRejected
         );
+    }
+
+    #[test]
+    fn seed_roundtrip_keeps_identity_stable() {
+        let a = NodeIdentity::generate().unwrap();
+        let seed = a.seed();
+        let b = NodeIdentity::from_seed(&seed);
+        assert_eq!(a.identity_hash(), b.identity_hash());
+        assert_eq!(a.public_key_bytes(), b.public_key_bytes());
+        assert_eq!(b.seed(), seed);
     }
 
     #[test]

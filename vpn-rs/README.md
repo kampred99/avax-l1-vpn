@@ -16,3 +16,5 @@ cargo build --release -p dvpn-node -p dvpn-client
 | `dvpn-client` | 1/2/3-hop circuit client library + `dvpn-client` CLI |
 
 Tests: unit tests per crate, E2E tests in `crates/dvpn-client/tests/e2e.rs` (2-hop USDC hybrid PQ session, rekey, metering, batch queue, security regressions, optional live-Anvil EIP-712 cross-check via `ANVIL_RPC_URL`, `SETTLEMENT_ADDR`, `ADAPTER_ADDR`, `USDC_ADDR`).
+
+Node keys are persisted in `--keys-dir` (`node-mldsa.seed`, `wireguard.key`, mode `0600`); with `--mock-wg=false` the daemon provisions `wg0` automatically. Client `connect` can lock escrow on-chain with `--payer-private-key` / `DVPN_PAYER_KEY` plus `--escrow-vault` and `--rpc`, and write WireGuard profiles with `--out-dir`.

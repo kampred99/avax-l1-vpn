@@ -799,3 +799,130 @@ pub fn parse_bytes32_hex(s: &str) -> VoucherResult<[u8; 32]> {
 
 /// Re-exported for `dvpn-node` binary convenience.
 pub use dvpn_pqc::SUITE_HYBRID_X25519_MLKEM768;
+
+/// Persistent node identity and WireGuard keys.
+pub mod keys {
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+
+    use dvpn_pqc::NodeIdentity;
+    use dvpn_wireguard::{generate_keypair, keypair_from_private_base64};
+
+    const IDENTITY_FILE: &str = "node-mldsa.seed";
+    const WG_KEY_FILE: &str = "wireguard.key";
+
+    #[derive(Clone)]
+    pub struct NodeKeys {
+        pub identity: NodeIdentity,
+        pub wg_private_key: String,
+        pub wg_public_key: String,
+    }
+
+    fn write_secret_file(path: &Path, contents: &str) -> Result<(), String> {
+        #[cfg(unix)]
+        let options = {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut o = OpenOptions::new();
+            o.write(true).create(true).truncate(true).mode(0o600);
+            o
+        };
+        #[cfg(not(unix))]
+        let options = {
+            let mut o = OpenOptions::new();
+            o.write(true).create(true).truncate(true);
+            o
+        };
+        let mut file = options
+            .open(path)
+            .map_err(|e| format!("open {}: {e}", path.display()))?;
+        file.write_all(contents.as_bytes())
+            .map_err(|e| format!("write {}: {e}", path.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("sync {}: {e}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("chmod {}: {e}", path.display()))?;
+        }
+        Ok(())
+    }
+
+    /// Loads persisted ML-DSA-65 identity + WireGuard keypair from `dir`,
+    /// creating and saving fresh keys (mode 0600) on first run.
+    pub fn load_or_create_node_keys(dir: impl AsRef<Path>) -> Result<NodeKeys, String> {
+        let dir = dir.as_ref();
+        fs::create_dir_all(dir).map_err(|e| format!("create keys dir {}: {e}", dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("chmod {}: {e}", dir.display()))?;
+        }
+
+        let id_path = dir.join(IDENTITY_FILE);
+        let identity = if id_path.exists() {
+            let raw = fs::read_to_string(&id_path)
+                .map_err(|e| format!("read {}: {e}", id_path.display()))?;
+            let bytes = hex::decode(raw.trim())
+                .map_err(|e| format!("invalid {} hex: {e}", id_path.display()))?;
+            let seed: [u8; 32] = bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| format!("invalid {} length: expected 32 bytes", id_path.display()))?;
+            NodeIdentity::from_seed(&seed)
+        } else {
+            let identity = NodeIdentity::generate().map_err(|e| e.to_string())?;
+            let seed = identity.seed();
+            write_secret_file(&id_path, &format!("{}\n", hex::encode(seed)))?;
+            identity
+        };
+
+        let wg_path = dir.join(WG_KEY_FILE);
+        let (wg_private_key, wg_public_key) = if wg_path.exists() {
+            let raw = fs::read_to_string(&wg_path)
+                .map_err(|e| format!("read {}: {e}", wg_path.display()))?;
+            keypair_from_private_base64(raw.trim())?
+        } else {
+            let (priv_b64, pub_b64) = generate_keypair()?;
+            write_secret_file(&wg_path, &format!("{priv_b64}\n"))?;
+            (priv_b64, pub_b64)
+        };
+
+        Ok(NodeKeys {
+            identity,
+            wg_private_key,
+            wg_public_key,
+        })
+    }
+
+    /// Returns the expected key file paths inside `dir` (useful for docs/ops checks).
+    pub fn key_paths(dir: impl AsRef<Path>) -> (PathBuf, PathBuf) {
+        let dir = dir.as_ref();
+        (dir.join(IDENTITY_FILE), dir.join(WG_KEY_FILE))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn creates_then_reloads_identical_node_keys() {
+            let dir = tempfile::tempdir().unwrap();
+            let a = load_or_create_node_keys(dir.path()).unwrap();
+            let b = load_or_create_node_keys(dir.path()).unwrap();
+            assert_eq!(a.identity.identity_hash(), b.identity.identity_hash());
+            assert_eq!(a.wg_private_key, b.wg_private_key);
+            assert_eq!(a.wg_public_key, b.wg_public_key);
+            let (id_path, wg_path) = key_paths(dir.path());
+            assert!(id_path.exists() && wg_path.exists());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&wg_path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+        }
+    }
+}

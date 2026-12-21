@@ -34,11 +34,13 @@ impl fmt::Display for WalletTier {
     }
 }
 
+pub mod evm;
+
 /// Talks to any Avalanche L1 Subnet-EVM or local Anvil JSON-RPC endpoint.
 #[derive(Clone)]
 pub struct RpcClient {
     pub endpoint: String,
-    http: reqwest::Client,
+    pub(crate) http: reqwest::Client,
 }
 
 impl RpcClient {

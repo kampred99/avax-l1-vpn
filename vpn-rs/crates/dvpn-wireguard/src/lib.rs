@@ -40,19 +40,48 @@ pub trait Backend: Send + Sync {
     fn rotate_psk(&self, iface: &str, peer_pub_key: &str, psk_base64: &str) -> Result<(), String>;
     fn remove_peer(&self, iface: &str, peer_pub_key: &str) -> Result<(), String>;
     fn read_usage(&self, iface: &str, peer_pub_key: &str) -> Result<PeerUsage, String>;
+
+    /// Ensures the kernel WireGuard interface exists with the given private key and address.
+    /// Mock/dry-run backends can keep the default no-op implementation.
+    fn configure_interface(
+        &self,
+        _iface: &str,
+        _private_key_base64: &str,
+        _listen_port: u16,
+        _address_cidr: &str,
+    ) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Creates a standard WireGuard Curve25519 keypair in base64 format.
 pub fn generate_keypair() -> Result<(String, String), String> {
     let mut raw = [0u8; 32];
     getrandom::fill(&mut raw).map_err(|e| format!("generate wg keypair: {e}"))?;
-    let secret = StaticSecret::from(raw);
+    keypair_from_private_bytes(&raw)
+}
+
+fn keypair_from_private_bytes(raw: &[u8; 32]) -> Result<(String, String), String> {
+    let secret = StaticSecret::from(*raw);
     let public = X25519Public::from(&secret);
     let engine = base64::engine::general_purpose::STANDARD;
     Ok((
         engine.encode(secret.to_bytes()),
         engine.encode(public.to_bytes()),
     ))
+}
+
+/// Loads a base64 WireGuard private key and returns `(private_base64, public_base64)`.
+pub fn keypair_from_private_base64(private_key_base64: &str) -> Result<(String, String), String> {
+    let engine = base64::engine::general_purpose::STANDARD;
+    let raw = engine
+        .decode(private_key_base64.trim())
+        .map_err(|e| format!("invalid WireGuard private key base64: {e}"))?;
+    let raw: [u8; 32] = raw
+        .as_slice()
+        .try_into()
+        .map_err(|_| "invalid WireGuard private key length (expected 32 bytes)".to_string())?;
+    keypair_from_private_bytes(&raw)
 }
 
 /// Executes real `wg` commands on a Linux WireGuard interface.
@@ -135,6 +164,41 @@ impl Backend for CliExecBackend {
         Ok(())
     }
 
+    fn configure_interface(
+        &self,
+        iface: &str,
+        private_key_base64: &str,
+        listen_port: u16,
+        address_cidr: &str,
+    ) -> Result<(), String> {
+        let key_file = write_temp_psk(private_key_base64)?;
+        let key_path = key_file
+            .path()
+            .to_str()
+            .ok_or_else(|| "invalid temp key path".to_string())?;
+
+        let exists = Command::new("ip")
+            .args(["link", "show", "dev", iface])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !exists {
+            run_checked("ip", &["link", "add", "dev", iface, "type", "wireguard"])?;
+        }
+
+        let port_string = listen_port.to_string();
+        let mut wg_args = vec!["set", iface, "private-key", key_path];
+        if listen_port > 0 {
+            wg_args.push("listen-port");
+            wg_args.push(&port_string);
+        }
+        run_checked(&self.wg_binary, &wg_args)?;
+
+        run_checked("ip", &["addr", "replace", address_cidr, "dev", iface])?;
+        run_checked("ip", &["link", "set", "dev", iface, "up"])?;
+        Ok(())
+    }
+
     fn remove_peer(&self, iface: &str, peer_pub_key: &str) -> Result<(), String> {
         let output = Command::new(&self.wg_binary)
             .args(["set", iface, "peer", peer_pub_key, "remove"])
@@ -171,6 +235,22 @@ fn combined_output(output: &std::process::Output) -> String {
     let mut buf = String::from_utf8_lossy(&output.stdout).into_owned();
     buf.push_str(&String::from_utf8_lossy(&output.stderr));
     buf
+}
+
+fn run_checked(binary: &str, args: &[&str]) -> Result<(), String> {
+    let output = Command::new(binary)
+        .args(args)
+        .output()
+        .map_err(|e| format!("{binary} {}: {e}", args.join(" ")))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{binary} {}: {} ({})",
+            args.join(" "),
+            output.status,
+            combined_output(&output).trim()
+        ));
+    }
+    Ok(())
 }
 
 /// Parses `wg show <iface> dump` tab-separated output.
@@ -391,5 +471,13 @@ mod tests {
         assert!(cfg.contains("PresharedKey = AAAA=="));
         assert!(cfg.contains("MTU = 1360"));
         assert!(cfg.contains("AllowedIPs = 0.0.0.0/0"));
+    }
+    #[test]
+    fn private_key_base64_reloads_same_public_key() {
+        let (priv_b64, pub_b64) = generate_keypair().unwrap();
+        let (priv2, pub2) = keypair_from_private_base64(&priv_b64).unwrap();
+        assert_eq!(priv2, priv_b64);
+        assert_eq!(pub2, pub_b64);
+        assert!(keypair_from_private_base64("not-base64!").is_err());
     }
 }

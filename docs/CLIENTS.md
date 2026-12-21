@@ -2,7 +2,7 @@
 
 Dokumen ini menjelaskan penggunaan CLI `dvpn-client` (dan library Rust `dvpn-client`) untuk menemukan node, memeriksa tier wallet, melakukan handshake Hybrid PQ, dan menghasilkan profil WireGuard 1/2/3-hop.
 
-> **Status jujur:** `dvpn-client` v0.1.0 sudah mengimplementasikan discovery, handshake hybrid PQ (X25519 + ML-KEM-768 + ML-DSA-65), rendering config WireGuard, signing voucher EIP-712, dan API library untuk usage/rekey/disconnect. Yang **belum otomatis di CLI**: `lockEscrow` on-chain, apply `wg-quick`, dan loop voucher otomatis. Detail ada di [Batasan CLI](#8-batasan-cli-saat-ini).
+> **Status jujur:** `dvpn-client` sudah mengimplementasikan discovery, handshake hybrid PQ (X25519 + ML-KEM-768 + ML-DSA-65), rendering config WireGuard, **lock escrow on-chain otomatis** (USDC approve + `EscrowVault.lockEscrow` / native DVPN), menulis profil WireGuard ke `--out-dir`, signing voucher EIP-712, dan API library untuk usage/rekey/disconnect. Yang **belum otomatis di CLI**: apply `wg-quick`, loop voucher, dan submit settlement. Detail ada di [Batasan CLI](#8-batasan-cli-saat-ini).
 
 ---
 
@@ -11,7 +11,7 @@ Dokumen ini menjelaskan penggunaan CLI `dvpn-client` (dan library Rust `dvpn-cli
 ### Unduh release (Linux x86_64 / aarch64)
 
 ```bash
-VER=v0.1.0
+VER=v0.2.0
 ARCH=linux-x86_64   # atau linux-aarch64
 curl -LO "https://github.com/kampred99/avax-l1-vpn/releases/download/${VER}/avax-l1-dvpn-${VER}-${ARCH}.tar.gz"
 curl -LO "https://github.com/kampred99/avax-l1-vpn/releases/download/${VER}/avax-l1-dvpn-${VER}-${ARCH}.tar.gz.sha256"
@@ -95,15 +95,42 @@ dvpn-client connect \
 | `--usdc` | `0x5FbD…0aa3` | Alamat USDC di L1 (dipakai jika `--currency usdc`) |
 | `--hop-cap` | `500000` | Plafon escrow per hop dalam satuan dasar token (wei DVPN / 1e-6 USDC) |
 | `--pq-required` | `true` | Tolak fallback klasik; wajibkan X25519+ML-KEM-768 |
+| `--rpc` | `http://127.0.0.1:8545` | RPC L1 untuk `lockEscrow` |
+| `--escrow-vault` | — | Alamat `EscrowVault.sol` (wajib saat lock escrow) |
+| `--payer-private-key` | env `DVPN_PAYER_KEY` | Private key wallet pembayar; mengaktifkan lock escrow on-chain |
+| `--lock-duration` | `3600` | Durasi escrow dalam detik (kontrak: 300..2592000) |
+| `--out-dir` | — | Tulis profil WireGuard tiap hop (`dvpn-hop-N.conf`, mode 0600) |
 
-Boolean menerima `--pq-required=false` maupun `--pq-required`.
+Boolean menerima `--pq-required=false` maupun `--pq-required`. Untuk produksi, set `DVPN_PAYER_KEY` lewat environment (bukan argumen `--payer-private-key`) agar private key tidak terlihat di daftar proses/shell history.
 
 ### Alur yang terjadi
 
 1. Client membuat ephemeral `sessionSigner` (secp256k1) baru di memori.
-2. Per hop: `GET /v1/info` → cek diversity ASN → generate kunci WireGuard X25519 → `POST /v1/session/connect` dengan `ClientHello` (X25519 + ML-KEM-768) + tanda tangan kontrol `connect` (EIP-712/Keccak domain `avax-l1-dvpn:ctrl:v1`).
-3. Node membalas `ServerHello` berisi ciphertext ML-KEM-768, public key ML-DSA-65, dan tanda tangan transcript; client memverifikasi `pq_identity_hash` (jika diharapkan), signature ML-DSA-65, lalu menurunkan PSK WireGuard 256-bit via HKDF-SHA-256.
-4. Client mencetak profil `wg-quick` tiap hop.
+2. **Jika `--payer-private-key` / `DVPN_PAYER_KEY` diset:**
+   - Preflight `GET /v1/info` tiap node untuk mengambil alamat `operator` (daftar `providers`) dan membuat `quoteHash`.
+   - `session_id` = `circuitHash` yang dikirim ke escrow.
+   - Rail USDC: kirim `approve(EscrowVault, total)` lalu `EscrowVault.lockEscrow(...)`; rail native DVPN: kirim `lockEscrow(...)` dengan `value = total`.
+   - Tunggu receipt dan cetak `Escrow locked: escrowId=... tx=...`.
+3. Per hop: `GET /v1/info` → cek diversity ASN → generate kunci WireGuard X25519 → `POST /v1/session/connect` dengan `ClientHello` (X25519 + ML-KEM-768) + tanda tangan kontrol `connect` (EIP-712/Keccak domain `avax-l1-dvpn:ctrl:v1`).
+4. Node membalas `ServerHello` berisi ciphertext ML-KEM-768, public key ML-DSA-65, dan tanda tangan transcript; client memverifikasi `pq_identity_hash` (jika diharapkan), signature ML-DSA-65, lalu menurunkan PSK WireGuard 256-bit via HKDF-SHA-256.
+5. Client mencetak profil `wg-quick` tiap hop; jika `--out-dir` diset, file `dvpn-hop-1.conf`, `dvpn-hop-2.conf`, ... ditulis dengan permission `0600`.
+
+Contoh dengan lock escrow (USDC):
+
+```bash
+export DVPN_PAYER_KEY=0x...   # wallet yang punya saldo USDC/DVPN di L1 (jangan commit!)
+dvpn-client connect \
+  --nodes http://127.0.0.1:8443 \
+  --chain-id 42661 \
+  --settlement 0xa513E6E4b8f2a923D98304ec87F64353C4D5C853 \
+  --escrow-vault 0x5FC8d32690cc91D4c39d9d3abcBD16989F875707 \
+  --rpc http://127.0.0.1:8545 \
+  --currency usdc --usdc 0x5FbDB2315678afecb367f032d93F642f64180aa3 \
+  --hop-cap 500000 --lock-duration 3600 --pq-required=true \
+  --out-dir ./wg-profiles
+```
+
+Untuk rail native: `--currency dvpn --hop-cap 10000000000000000` (value transaksi = jumlah cap semua hop). Jika payer belum punya saldo token, transaksi gagal saat `eth_estimateGas` (mis. `SafeTransfer__ERC20FromFailed` untuk USDC); fund wallet terlebih dahulu.
 
 Contoh output:
 
@@ -141,17 +168,13 @@ Aturan profil:
 
 ### Mengaktifkan tunnel dari output
 
-Simpan tiap blok ke file terpisah, lalu (butuh root):
+Gunakan `--out-dir ./wg-profiles` agar CLI menulis file `dvpn-hop-N.conf` (mode `0600`), atau simpan manual tiap blok. Lalu (butuh root):
 
 ```bash
 sudo mkdir -p /etc/wireguard
 # misal 2-hop:
-sudo tee /etc/wireguard/dvpn-entry.conf >/dev/null <<'EOF'
-...blok Hop 1...
-EOF
-sudo tee /etc/wireguard/dvpn-exit.conf >/dev/null <<'EOF'
-...blok Hop 2...
-EOF
+sudo install -m 600 wg-profiles/dvpn-hop-1.conf /etc/wireguard/dvpn-entry.conf
+sudo install -m 600 wg-profiles/dvpn-hop-2.conf /etc/wireguard/dvpn-exit.conf
 sudo chmod 600 /etc/wireguard/dvpn-*.conf
 sudo wg-quick up dvpn-entry
 sudo wg-quick up dvpn-exit
@@ -163,7 +186,7 @@ sudo wg-quick down dvpn-entry
 Catatan:
 - Gunakan nama interface unik (bukan `wg0` bila bentrok); `wg-quick` memakai nama file sebagai nama interface.
 - Untuk 2/3-hop, pastikan route outer hop hanya ke endpoint hop berikutnya; jangan pasang DNS/route default di outer hop.
-- **Batasan node saat ini:** `dvpn-node` belum mengikat kunci WireGuard in-memory-nya ke interface kernel `wg0`, sehingga handshake WireGuard nyata dapat gagal meski handshake PQ sukses. Lihat [RUN-NODE.md](RUN-NODE.md#8-batasan-saat-ini-pra-produksi).
+- **Node mode kernel:** `dvpn-node --mock-wg=false` membuat/mengatur `wg0` dari kunci persisten (`--keys-dir`) sehingga handshake WireGuard nyata memakai kunci yang sama dengan `wg_public_key` di `/v1/info`. Tunnel 1-hop sudah diverifikasi lokal (ping gateway `10.66.0.1` lewat kernel WireGuard + hybrid PQ PSK). Lihat [RUN-NODE.md](RUN-NODE.md).
 
 ---
 
@@ -254,15 +277,19 @@ Crate: `dvpn-client`, `dvpn-node`, `dvpn-pqc`, `dvpn-voucher`, `dvpn-wireguard`,
 | `HTTP 409: session already active` | `session_id` sudah aktif di node; pakai circuit baru |
 | `HTTP 400: invalid uint256 cumulative_amount` | Nominal voucher di luar `[0, 2^256-1]` |
 | `HTTP 401: voucher expired/under-reports bytes/below priced minimum/signer mismatch` | Nonce/expiry/bytes/nominal/signer tidak sesuai; periksa harga node & jam |
-| Profil WireGuard gagal handshake | Node belum memakai kunci WG yang sama dengan host `wg0` (lihat batasan node); untuk uji control plane pakai `--mock-wg=true` |
+| `lockEscrow failed: ... SafeTransfer__ERC20FromFailed` | Saldo USDC payer kurang di L1 (approve sudah otomatis) | Isi USDC payer atau pakai rail `dvpn` |
+| `lockEscrow failed: ... insufficient funds` | Saldo native payer kurang untuk value escrow + gas | Isi DVPN/ETH native di L1 |
+| `--escrow-vault is required` | Set `--payer-private-key` tanpa alamat escrow | Tambahkan `--escrow-vault <EscrowVault>` |
+| Profil WireGuard tidak connect | Pakai node `--mock-wg=true` atau `wg0` belum terkonfigurasi | Jalankan node `--mock-wg=false` (root) agar `wg0` dibuat dengan kunci persisten; cek `wg show wg0` |
 | `wallet-tier` error RPC | RPC URL/L1 salah atau node belum jalan; `cast chain-id --rpc-url ...` harus `42661` |
 
 ---
 
 ## 8. Batasan CLI Saat Ini
 
-1. `connect` belum memanggil `EscrowVault.lockEscrow` otomatis dan belum memverifikasi escrow aktif di node; `session_id` dibuat acak dan tidak terikat `circuitHash` escrow. Untuk alur penuh gunakan library Rust (`connect_circuit` dengan `session_id` yang sama dengan `circuitHash`) atau integrasi fase berikutnya.
-2. `connect` hanya mencetak profil WireGuard; belum menerapkan `wg-quick up`, belum menjalankan loop voucher tiap 10 MB/60 detik, dan belum memanggil `Settlement.submitBatch`/`finalizeBatch`.
-3. Belum ada dukungan wallet on-chain langsung (EOA/Safe/Quill) di CLI; `gen-signer` hanya membuat kunci ephemeral. Verifikasi on-chain memakai `cast`/library.
+1. **Auto lock escrow sudah ada**, tetapi node belum memverifikasi escrow on-chain sebelum melayani sesi; escrow tetap terkunci on-chain dan bisa di-refund setelah `expiresAt` (permissionless, non-pausable) bila sesi gagal.
+2. `connect` hanya mencetak/menulis profil WireGuard; belum menerapkan `wg-quick up`, belum menjalankan loop voucher tiap 10 MB/60 detik, dan belum memanggil `Settlement.submitBatch`/`finalizeBatch` (pakai library Rust / operator script).
+3. Belum ada dukungan wallet on-chain langsung (EOA/Safe/Quill) selain private key EOA legacy tx; `gen-signer` hanya membuat kunci ephemeral. Verifikasi on-chain memakai `cast`/library.
 4. `--pq-required=true` adalah default; jangan dimatikan untuk penggunaan nyata. Perlindungan post-quantum **on-chain** (Quill ML-DSA precompile) tetap `UPSTREAM DEPENDENCY`.
-5. Belum ada package desktop/mobile; shared core Rust (`dvpn-pqc`, `dvpn-voucher`, dll.) siap dipakai via FFI di fase berikutnya.
+5. `--lock-duration` harus di rentang 300..2,592,000 detik; kontrak menolak di luar itu. Jangan gunakan private key payer utama di VPS; gunakan wallet terpisah/env.
+6. Belum ada package desktop/mobile; shared core Rust (`dvpn-pqc`, `dvpn-voucher`, dll.) siap dipakai via FFI di fase berikutnya.

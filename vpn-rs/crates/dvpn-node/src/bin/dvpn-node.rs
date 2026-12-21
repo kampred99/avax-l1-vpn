@@ -6,7 +6,7 @@ use std::sync::Arc;
 use dvpn_node::{Config, Server, TokenRate};
 use dvpn_pqc::NodeIdentity;
 use dvpn_voucher::{NATIVE_DVPN_ADDRESS, format_address, parse_address_hex};
-use dvpn_wireguard::{Backend, CliExecBackend, MockBackend, generate_keypair};
+use dvpn_wireguard::{Backend, CliExecBackend, MockBackend};
 
 #[derive(Parser, Debug)]
 #[command(name = "dvpn-node", about = "Avalanche L1 dVPN Node Daemon")]
@@ -41,6 +41,15 @@ struct Args {
     /// Public WireGuard UDP endpoint
     #[arg(long, default_value = "127.0.0.1:51820")]
     wg_endpoint: String,
+    /// Directory for persisted ML-DSA-65 identity & WireGuard keys
+    #[arg(long, default_value = "dvpn-node-data")]
+    keys_dir: String,
+    /// Kernel WireGuard UDP listen port (used with --mock-wg=false)
+    #[arg(long, default_value_t = 51820)]
+    wg_listen_port: u16,
+    /// Kernel WireGuard interface gateway address/prefix (used with --mock-wg=false)
+    #[arg(long, default_value = "10.66.0.1/16")]
+    wg_address: String,
     /// Use in-memory WireGuard backend (set false on Linux root VPS)
     #[arg(long, num_args = 0..=1, default_missing_value = "true", default_value_t = true, action = clap::ArgAction::Set)]
     mock_wg: bool,
@@ -83,25 +92,33 @@ async fn main() {
         }
     };
 
-    let id = match NodeIdentity::generate() {
+    let keys = match dvpn_node::keys::load_or_create_node_keys(&args.keys_dir) {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("generate ML-DSA-65 identity: {e}");
+            eprintln!("load/create node keys in {}: {e}", args.keys_dir);
             std::process::exit(1);
         }
     };
-    let (_, wg_pub) = match generate_keypair() {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("generate WireGuard keypair: {e}");
-            std::process::exit(1);
-        }
-    };
+    let id: NodeIdentity = keys.identity.clone();
+    let wg_pub = keys.wg_public_key.clone();
 
     let backend: Arc<dyn Backend> = if args.mock_wg {
         Arc::new(MockBackend::new())
     } else {
-        Arc::new(CliExecBackend::new())
+        let cli_backend = CliExecBackend::new();
+        if let Err(e) = cli_backend.configure_interface(
+            &args.wg_iface,
+            &keys.wg_private_key,
+            args.wg_listen_port,
+            &args.wg_address,
+        ) {
+            eprintln!(
+                "configure WireGuard interface {} failed: {e}",
+                args.wg_iface
+            );
+            std::process::exit(1);
+        }
+        Arc::new(cli_backend)
     };
 
     let mut rates = BTreeMap::new();
@@ -147,8 +164,8 @@ async fn main() {
 
     let id_hash = srv.identity().identity_hash();
     eprintln!(
-        "avax-l1-dvpn node starting on {} (role={} country={} asn={} mockWG={})",
-        args.listen, args.role, args.country, args.asn, args.mock_wg
+        "avax-l1-dvpn node starting on {} (role={} country={} asn={} mockWG={} keysDir={})",
+        args.listen, args.role, args.country, args.asn, args.mock_wg, args.keys_dir
     );
     eprintln!(
         "operator={} pqSuite={} pqIdentityHash=0x{}",

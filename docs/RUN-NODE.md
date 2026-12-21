@@ -16,8 +16,8 @@ Node operator (`ENTRY`, `MIDDLE`, `EXIT`, atau `ALL`) menyediakan kontrol plane 
 | CPU/RAM | minimal 1 vCPU / 1 GB (2 vCPU / 2 GB untuk trafik tinggi) |
 | Disk | 10 GB (state sesi hanya di RAM; log systemd) |
 | Jaringan | IPv4 publik statis; UDP `51820` (WireGuard); TCP `8443` (control plane, **wajib di belakang TLS/reverse proxy atau dibatasi firewall**) |
-| Software | `wg` (wireguard-tools), `nftables`, `curl`, `jq`, `systemd` |
-| Akses | `root` (daemon memanggil `wg set` pada kernel) |
+| Software | `wg` (wireguard-tools), `iproute2` (`ip`), modul kernel WireGuard, `nftables`, `curl`, `jq`, `systemd` |
+| Akses | `root` (daemon membuat/mengatur interface `wg0` lewat `ip` + `wg set`) |
 
 > Jika VPS yang sama juga menjadi validator L1, buka TCP `9651` untuk AvalancheGo — lihat [JOIN-VALIDATOR.md](JOIN-VALIDATOR.md). Kunci validator L1 **harus terpisah** dari kunci operator VPN (`--operator`).
 
@@ -29,7 +29,7 @@ Node operator (`ENTRY`, `MIDDLE`, `EXIT`, atau `ALL`) menyediakan kontrol plane 
 
 ```bash
 # x86_64; ganti ke linux-aarch64 pada mesin ARM64
-VER=v0.1.0
+VER=v0.2.0
 ARCH=linux-x86_64
 curl -LO "https://github.com/kampred99/avax-l1-vpn/releases/download/${VER}/avax-l1-dvpn-${VER}-${ARCH}.tar.gz"
 curl -LO "https://github.com/kampred99/avax-l1-vpn/releases/download/${VER}/avax-l1-dvpn-${VER}-${ARCH}.tar.gz.sha256"
@@ -63,25 +63,26 @@ Butuh Rust toolchain ≥ 1.89 (edition 2024).
 
 ```bash
 sudo apt update
-sudo apt install -y wireguard wireguard-tools nftables curl jq
-
-# Contoh konfigurasi host wg0 (gateway 10.66.0.1, pool klien 10.66.0.0/16)
-sudo mkdir -p /etc/wireguard
-sudo sh -c 'wg genkey | tee /etc/wireguard/wg0.key | wg pubkey > /etc/wireguard/wg0.pub'
-sudo chmod 600 /etc/wireguard/wg0.key
-
-sudo tee /etc/wireguard/wg0.conf >/dev/null <<EOF
-[Interface]
-PrivateKey = $(sudo cat /etc/wireguard/wg0.key)
-Address = 10.66.0.1/16
-ListenPort = 51820
-EOF
-
-sudo systemctl enable --now wg-quick@wg0
-sudo wg show wg0
+sudo apt install -y wireguard wireguard-tools iproute2 nftables curl jq
 ```
 
-> **Batasan pra-produksi:** `dvpn-node` saat ini meng-generate pasangan kunci WireGuard **di memori saat start** untuk diiklankan di `/v1/info` (`wg_public_key`) dan tidak membaca/menulis `/etc/wireguard/wg0.key`. Artinya trafik tunnel nyata dengan kunci host di atas belum tersambung otomatis; gunakan `--mock-wg=true` untuk pengujian control plane. Lihat [Batasan saat ini](#8-batasan-saat-ini-pra-produksi).
+Saat dijalankan dengan `--mock-wg=false` (mode produksi), daemon **mengurus interface kernel sendiri** memakai kunci WireGuard persisten dari `--keys-dir`:
+1. Membuat `wg0` (`ip link add dev wg0 type wireguard`) bila belum ada.
+2. Memasang private key + `listen-port` (`wg set wg0 private-key ... listen-port 51820`).
+3. Memasang gateway `10.66.0.1/16` (`ip addr replace ...`) dan mengaktifkan interface (`ip link set wg0 up`).
+
+Kunci disimpan di `--keys-dir` (default `dvpn-node-data`; unit systemd memakai `/var/lib/dvpn-node`):
+- `node-mldsa.seed` — seed ML-DSA-65 (hex, mode `0600`)
+- `wireguard.key` — private key WireGuard base64 (mode `0600`)
+
+Identitas node (`pq_identity_hash`, `wg_public_key`) **stabil setelah restart**. Backup direktori ini dengan aman; jangan bagikan isinya, dan jangan jalankan `wg-quick@wg0` bersamaan dengan daemon karena daemon yang mengatur interface `wg0`.
+
+Verifikasi setelah start:
+
+```bash
+sudo wg show wg0
+ip addr show dev wg0
+```
 
 ### 3.2 Aturan egress anti-abuse (Exit Node)
 
@@ -123,12 +124,13 @@ Unit contoh ada di [`systemd/dvpn-node.service`](../systemd/dvpn-node.service):
 ```ini
 [Unit]
 Description=Avalanche L1 dVPN Node Daemon (WireGuard + Hybrid ML-KEM-768 PSK)
-After=network-online.target wg-quick@wg0.service
+After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
 User=root
+StateDirectory=dvpn-node
 ExecStart=/usr/local/bin/dvpn-node \
   --listen :8443 \
   --chain-id 42661 \
@@ -136,6 +138,9 @@ ExecStart=/usr/local/bin/dvpn-node \
   --country SG \
   --asn 13335 \
   --wg-iface wg0 \
+  --keys-dir /var/lib/dvpn-node \
+  --wg-listen-port 51820 \
+  --wg-address 10.66.0.1/16 \
   --wg-endpoint REPLACE_WITH_PUBLIC_IP:51820 \
   --mock-wg=false \
   --settlement REPLACE_WITH_SETTLEMENT_ADDR \
@@ -173,6 +178,9 @@ sudo systemctl enable --now dvpn-node
 | `--country` | `SG` | Kode negara ISO-3166 alpha-2 |
 | `--asn` | `13335` | Autonomous System Number |
 | `--wg-iface` | `wg0` | Interface WireGuard kernel |
+| `--keys-dir` | `dvpn-node-data` | Direktori kunci persisten ML-DSA-65 + WireGuard |
+| `--wg-listen-port` | `51820` | Port UDP listen interface WireGuard (mode kernel) |
+| `--wg-address` | `10.66.0.1/16` | Gateway/subnet interface WireGuard (mode kernel) |
 | `--wg-endpoint` | `127.0.0.1:51820` | Endpoint UDP publik yang diiklankan ke klien |
 | `--mock-wg` | `true` | `false` untuk memakai `wg` kernel; `true` untuk in-memory (tes) |
 | `--print-nftables` | `false` | Cetak ruleset egress lalu keluar |
@@ -306,13 +314,15 @@ cast send $REGISTRY "setTokenPricing(address,uint256,uint256,bool)" \
 
 ## 8. Batasan Saat Ini (pra-produksi)
 
-Dokumentasikan agar tidak menyesatkan:
+Sudah berfungsi dan terverifikasi lokal: kontrol plane Hybrid PQ, persistensi identitas/kunci node, provisioning interface WireGuard kernel otomatis (`--mock-wg=false`), dan **tunnel kernel WireGuard 1-hop end-to-end** (handshake + ping gateway `10.66.0.1` di network namespace uji).
 
-1. **Identitas persisten belum ada:** `dvpn-node` meng-generate identitas ML-DSA-65 dan pasangan kunci WireGuard baru setiap start. `pq_identity_hash` dan `wg_public_key` berubah setelah restart; registrasi on-chain dan verifikasi klien harus diperbarui. Belum ada flag untuk memuat kunci dari file/HSM.
-2. **Kunci privat WireGuard tidak di-wire ke kernel:** backend `wg set` hanya menambahkan peer + PSK; kunci host `wg0` masih manual dan belum memakai pasangan kunci yang diiklankan. Trafik tunnel nyata belum end-to-end sampai ini disambungkan.
-3. **Submit settlement manual:** antrean `/v1/batches` belum dikirim otomatis ke `Settlement.submitBatch`.
-4. **Control plane HTTP polos:** pasang reverse proxy TLS (Caddy/Nginx) atau batasi akses; belum ada auth untuk `/v1/batches`.
-5. **Belum ada pengikatan escrow on-chain di daemon:** node memverifikasi voucher EIP-712, belum mengecek `EscrowVault.lockEscrow` sebelum melayani sesi (integrasi fase berikutnya).
+Yang masih terbatas:
+
+1. **Submit settlement manual:** antrean `/v1/batches` belum dikirim otomatis ke `Settlement.submitBatch`.
+2. **Control plane HTTP polos:** pasang reverse proxy TLS (Caddy/Nginx) atau batasi akses; belum ada auth untuk `/v1/batches`.
+3. **Belum ada verifikasi escrow on-chain di daemon:** node memverifikasi voucher EIP-712, belum mengecek `EscrowVault.lockEscrow` sebelum melayani sesi (integrasi fase berikutnya).
+4. **Forwarding multi-hop/exit NAT manual:** untuk Exit Node, aktifkan `net.ipv4.ip_forward=1` dan pasang ruleset nftables (`--print-nftables`); routing antar-hop 2/3-hop belum diotomatisasi.
+5. **Belum ada enkripsi at-rest/HSM untuk kunci node:** file kunci dilindungi permission `0600` di `--keys-dir`; gunakan disk terenkripsi/backup aman.
 6. **Avalanche Quill (ML-DSA on-chain)** masih `UPSTREAM DEPENDENCY`; EOA ECDSA low-S sudah didukung dan diuji.
 
 Kontribusi perbaikan dipersilakan lewat branch/PR di [github.com/kampred99/avax-l1-vpn](https://github.com/kampred99/avax-l1-vpn).
