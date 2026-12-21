@@ -56,5 +56,6 @@ Push a `v*` tag (or run the **Release** workflow manually) to build and publish:
 - **Run a node (operator VPS):** [docs/RUN-NODE.md](docs/RUN-NODE.md)
 - **Join as an L1 validator:** [docs/JOIN-VALIDATOR.md](docs/JOIN-VALIDATOR.md)
 - **Clients (CLI, 1/2/3-hop, vouchers, escrow):** [docs/CLIENTS.md](docs/CLIENTS.md)
+- **arXiv research notes (privacy, PQC, traffic analysis, incentives, Avalanche):** [docs/RESEARCH-ARXIV.md](docs/RESEARCH-ARXIV.md)
 - Subnet-EVM Genesis & ICTT Guide: [chain/README.md](chain/README.md)
 - systemd unit for a VPS node: [systemd/dvpn-node.service](systemd/dvpn-node.service)
