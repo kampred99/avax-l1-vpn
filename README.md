@@ -78,5 +78,6 @@ Push a `v*` tag (or run the **Release** workflow manually) to build and publish:
 - **Clients (CLI, 1/2/3-hop, vouchers, escrow):** [docs/CLIENTS.md](docs/CLIENTS.md)
 - **arXiv research notes (privacy, PQC, traffic analysis, incentives, Avalanche):** [docs/RESEARCH-ARXIV.md](docs/RESEARCH-ARXIV.md)
 - **Formal model (TLA+ / TLC):** [formal/README.md](formal/README.md)
+- **Local end-to-end test report (2026-12-21):** [docs/TEST-REPORT-2026-12-21.md](docs/TEST-REPORT-2026-12-21.md)
 - Subnet-EVM Genesis & ICTT Guide: [chain/README.md](chain/README.md)
 - systemd unit for a VPS node: [systemd/dvpn-node.service](systemd/dvpn-node.service)
