@@ -47,6 +47,12 @@ struct Args {
     /// VPN client subnet used in generated nftables ruleset
     #[arg(long, default_value = "10.66.0.0/16")]
     wg_subnet: String,
+    /// Optional comma-separated destination CIDR allowlist for restricted exit nodes
+    #[arg(long, value_delimiter = ',')]
+    egress_allow_cidr: Vec<String>,
+    /// Optional comma-separated destination CIDR blocklist for exit nodes
+    #[arg(long, value_delimiter = ',')]
+    egress_block_cidr: Vec<String>,
     /// Directory for persisted ML-DSA-65 identity & WireGuard keys
     #[arg(long, default_value = "dvpn-node-data")]
     keys_dir: String,
@@ -78,14 +84,19 @@ async fn main() {
     let args = Args::parse();
 
     if args.print_nftables {
-        print!(
-            "{}",
-            dvpn_firewall::render_exit_nftables(
-                &args.wg_iface,
-                &args.egress_iface,
-                &args.wg_subnet
-            )
-        );
+        match dvpn_firewall::render_exit_nftables_policy(
+            &args.wg_iface,
+            &args.egress_iface,
+            &args.wg_subnet,
+            &args.egress_allow_cidr,
+            &args.egress_block_cidr,
+        ) {
+            Ok(rules) => print!("{rules}"),
+            Err(e) => {
+                eprintln!("invalid egress policy: {e}");
+                std::process::exit(1);
+            }
+        }
         return;
     }
 

@@ -9,7 +9,7 @@
 set -euo pipefail
 
 REPO="kampred99/avax-l1-vpn"
-DEFAULT_VERSION="v0.3.0"
+DEFAULT_VERSION="v0.4.0"
 NODE_KEYS_DIR="/var/lib/dvpn-node"
 NODE_ENV_DIR="/etc/dvpn-node"
 NODE_ENV_FILE="${NODE_ENV_DIR}/node.env"
@@ -38,6 +38,8 @@ WG_ADDRESS="10.66.0.1/16"
 WG_SUBNET="10.66.0.0/16"
 WG_ENDPOINT=""
 EGRESS_IFACE=""
+EGRESS_ALLOW_CIDR=""
+EGRESS_BLOCK_CIDR=""
 MAX_PSK_AGE="300"
 BATCHES_TOKEN=""
 RPC_URL=""
@@ -82,6 +84,8 @@ Node options:
   --wg-subnet <cidr>     VPN client subnet for nftables (default 10.66.0.0/16)
   --wg-endpoint <hp>     Public WireGuard endpoint (default: detected public IP:wg-port)
   --egress-iface <if>    Public egress interface (default: default-route iface)
+  --egress-allow-cidr <csv>  Restricted exit: only allow these destination CIDRs
+  --egress-block-cidr <csv>  Extra destination CIDRs to block
   --max-psk-age <sec>    Fail-closed rekey requirement (default 300, 0=off)
   --batches-token <tok>  Token for GET /v1/batches (default: reuse/generate)
 
@@ -115,6 +119,8 @@ while [[ $# -gt 0 ]]; do
     --wg-subnet) WG_SUBNET="${2:?}"; shift 2 ;;
     --wg-endpoint) WG_ENDPOINT="${2:?}"; shift 2 ;;
     --egress-iface) EGRESS_IFACE="${2:?}"; shift 2 ;;
+    --egress-allow-cidr) EGRESS_ALLOW_CIDR="${2:?}"; shift 2 ;;
+    --egress-block-cidr) EGRESS_BLOCK_CIDR="${2:?}"; shift 2 ;;
     --max-psk-age) MAX_PSK_AGE="${2:?}"; shift 2 ;;
     --batches-token) BATCHES_TOKEN="${2:?}"; shift 2 ;;
     --rpc-url) RPC_URL="${2:?}"; shift 2 ;;
@@ -328,7 +334,10 @@ EOF
   if [[ "$DRY_RUN" == "1" ]]; then
     log "[dry-run] would generate ${NFT_FILE} (wg=${WG_IFACE}, egress=${EGRESS_IFACE}, subnet=${WG_SUBNET})"
   else
-    dvpn-node --wg-iface "$WG_IFACE" --egress-iface "$EGRESS_IFACE" --wg-subnet "$WG_SUBNET" --print-nftables > "$NFT_FILE"
+    local nft_args=(--wg-iface "$WG_IFACE" --egress-iface "$EGRESS_IFACE" --wg-subnet "$WG_SUBNET")
+    [[ -n "$EGRESS_ALLOW_CIDR" ]] && nft_args+=(--egress-allow-cidr "$EGRESS_ALLOW_CIDR")
+    [[ -n "$EGRESS_BLOCK_CIDR" ]] && nft_args+=(--egress-block-cidr "$EGRESS_BLOCK_CIDR")
+    dvpn-node "${nft_args[@]}" --print-nftables > "$NFT_FILE"
     nft -c -f "$NFT_FILE"
     nft -f "$NFT_FILE"
   fi

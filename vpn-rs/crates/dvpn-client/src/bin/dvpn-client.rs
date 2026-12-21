@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -5,7 +6,8 @@ use clap::{Parser, Subcommand};
 use num_bigint::BigUint;
 
 use dvpn_chain::{RpcClient, WalletTier};
-use dvpn_client::{HopTarget, connect_circuit, fetch_node_info};
+use dvpn_client::{HopTarget, connect_circuit, fetch_node_info, probe_node};
+use dvpn_node::{VoucherJson, decode_voucher_json, parse_bytes32_hex};
 use dvpn_voucher::{
     NATIVE_DVPN_ADDRESS, format_address, generate_signer_key, keccak256, parse_address_hex,
     parse_private_key_hex, signing_key_bytes,
@@ -28,6 +30,18 @@ enum Commands {
         /// Comma-separated node control URLs
         #[arg(long, default_value = "http://127.0.0.1:8443")]
         nodes: String,
+    },
+    /// Probe node liveness (signed ML-DSA-65 challenge) + latency/scores
+    Probe {
+        /// Comma-separated node control URLs
+        #[arg(long, default_value = "http://127.0.0.1:8443")]
+        nodes: String,
+        /// Number of signed probe rounds per node
+        #[arg(long, default_value_t = 3)]
+        rounds: usize,
+        /// Output JSON
+        #[arg(long, num_args = 0..=1, default_missing_value = "true", default_value_t = false, action = clap::ArgAction::Set)]
+        json: bool,
     },
     /// Inspect honest wallet security tier (EOA vs ERC-1271)
     WalletTier {
@@ -77,6 +91,36 @@ enum Commands {
         #[arg(long)]
         out_dir: Option<String>,
     },
+    /// Submit queued voucher batches to Settlement.sol and/or finalize after dispute window
+    Settle {
+        /// Node /v1/batches URL
+        #[arg(long, default_value = "http://127.0.0.1:8443/v1/batches")]
+        batches_url: String,
+        /// Bearer token for /v1/batches (or env DVPN_BATCHES_TOKEN)
+        #[arg(long)]
+        batches_token: Option<String>,
+        /// L1 JSON-RPC URL
+        #[arg(long, default_value = "http://127.0.0.1:8545")]
+        rpc: String,
+        /// Settlement.sol address
+        #[arg(long, default_value = "0x0000000000000000000000000000000000000001")]
+        settlement: String,
+        /// Provider/operator private key (or env DVPN_PROVIDER_KEY)
+        #[arg(long)]
+        provider_private_key: Option<String>,
+        /// receiptsRoot (32-byte hex) attached to submitted batches
+        #[arg(
+            long,
+            default_value = "0x0000000000000000000000000000000000000000000000000000000000000000"
+        )]
+        receipts_root: String,
+        /// Only finalize this existing batchId instead of submitting queued batches
+        #[arg(long)]
+        finalize_batch: Option<String>,
+        /// Random delay 0..N ms before each submission (timing-correlation reduction)
+        #[arg(long, default_value_t = 0)]
+        jitter_ms: u64,
+    },
     /// Generate a fresh ephemeral sessionSigner keypair
     GenSigner,
 }
@@ -86,6 +130,11 @@ async fn main() {
     let cli = Cli::parse();
     match cli.command {
         Commands::Discover { nodes } => cmd_discover(&nodes).await,
+        Commands::Probe {
+            nodes,
+            rounds,
+            json,
+        } => cmd_probe(&nodes, rounds, json).await,
         Commands::WalletTier { rpc, address } => cmd_wallet_tier(&rpc, &address).await,
         Commands::Connect {
             nodes,
@@ -117,7 +166,193 @@ async fn main() {
             )
             .await
         }
+        Commands::Settle {
+            batches_url,
+            batches_token,
+            rpc,
+            settlement,
+            provider_private_key,
+            receipts_root,
+            finalize_batch,
+            jitter_ms,
+        } => {
+            cmd_settle(
+                &batches_url,
+                batches_token.as_deref(),
+                &rpc,
+                &settlement,
+                provider_private_key.as_deref(),
+                &receipts_root,
+                finalize_batch.as_deref(),
+                jitter_ms,
+            )
+            .await
+        }
         Commands::GenSigner => cmd_gen_signer(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cmd_settle(
+    batches_url: &str,
+    batches_token: Option<&str>,
+    rpc_url: &str,
+    settlement_hex: &str,
+    provider_private_key: Option<&str>,
+    receipts_root_hex: &str,
+    finalize_batch: Option<&str>,
+    jitter_ms: u64,
+) {
+    let settlement_addr = match parse_address_hex(settlement_hex) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("invalid --settlement: {e}");
+            std::process::exit(1);
+        }
+    };
+    let key_hex = provider_private_key
+        .map(|s| s.to_string())
+        .or_else(|| std::env::var("DVPN_PROVIDER_KEY").ok());
+    let Some(key_hex) = key_hex else {
+        eprintln!("--provider-private-key or DVPN_PROVIDER_KEY is required");
+        std::process::exit(1);
+    };
+    let (provider_key, provider_addr) = match parse_private_key_hex(&key_hex) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("invalid provider private key: {e}");
+            std::process::exit(1);
+        }
+    };
+    let rpc_client = RpcClient::new(rpc_url);
+
+    if let Some(batch_hex) = finalize_batch {
+        let batch_id = match parse_bytes32_hex(batch_hex) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("invalid --finalize-batch: {e}");
+                std::process::exit(1);
+            }
+        };
+        match rpc_client
+            .finalize_batch(&provider_key, settlement_addr, batch_id)
+            .await
+        {
+            Ok(tx) => println!("Finalized batch 0x{} tx={tx}", hex::encode(batch_id)),
+            Err(e) => {
+                eprintln!("finalizeBatch failed: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    let receipts_root = match parse_bytes32_hex(receipts_root_hex) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("invalid --receipts-root: {e}");
+            std::process::exit(1);
+        }
+    };
+    let token = batches_token
+        .map(|s| s.to_string())
+        .or_else(|| std::env::var("DVPN_BATCHES_TOKEN").ok());
+    let http = reqwest::Client::new();
+    let mut req = http.get(batches_url);
+    if let Some(t) = token.as_deref() {
+        req = req.bearer_auth(t);
+    }
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("fetch {batches_url} failed: {e}");
+            std::process::exit(1);
+        }
+    };
+    let status = resp.status();
+    let body = match resp.bytes().await {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("read batches response failed: {e}");
+            std::process::exit(1);
+        }
+    };
+    if status != reqwest::StatusCode::OK {
+        eprintln!(
+            "batches endpoint HTTP {}: {}",
+            status.as_u16(),
+            String::from_utf8_lossy(&body).trim()
+        );
+        std::process::exit(1);
+    }
+    let batches: BTreeMap<String, Vec<Vec<VoucherJson>>> = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("decode batches JSON failed: {e}");
+            std::process::exit(1);
+        }
+    };
+    let mut submitted = 0usize;
+    let mut had_error = false;
+    for (token_hex, chunks) in batches {
+        for chunk in chunks {
+            let mut claims = Vec::new();
+            let mut mismatched = false;
+            for vj in &chunk {
+                match decode_voucher_json(vj) {
+                    Ok(claim) if claim.provider == provider_addr => claims.push(claim),
+                    Ok(_) => {
+                        mismatched = true;
+                        break;
+                    }
+                    Err(e) => {
+                        eprintln!("invalid queued voucher for {token_hex}: {e}");
+                        had_error = true;
+                        mismatched = true;
+                        break;
+                    }
+                }
+            }
+            if mismatched || claims.is_empty() {
+                if mismatched {
+                    eprintln!("skipping batch for {token_hex}: provider mismatch/invalid");
+                }
+                continue;
+            }
+            if jitter_ms > 0 {
+                let nanos = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.subsec_nanos() as u64)
+                    .unwrap_or(0);
+                let delay = nanos % (jitter_ms + 1);
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            match rpc_client
+                .submit_batch(&provider_key, settlement_addr, &claims, receipts_root)
+                .await
+            {
+                Ok((tx, batch_id)) => {
+                    submitted += 1;
+                    println!(
+                        "Submitted {} claim(s) token={} batchId=0x{} tx={}",
+                        claims.len(),
+                        token_hex,
+                        hex::encode(batch_id),
+                        tx
+                    );
+                }
+                Err(e) => {
+                    eprintln!("submitBatch failed for {token_hex}: {e}");
+                    had_error = true;
+                }
+            }
+        }
+    }
+    if submitted == 0 && !had_error {
+        println!("No queued batches to submit.");
+    }
+    if had_error {
+        std::process::exit(1);
     }
 }
 
@@ -138,6 +373,55 @@ async fn cmd_discover(nodes_csv: &str) {
             }
             Err(e) => eprintln!("[ERROR] {u}: {e}"),
         }
+    }
+}
+
+async fn cmd_probe(nodes_csv: &str, rounds: usize, json_out: bool) {
+    let http_client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("http client");
+    let mut reports = Vec::new();
+    let mut had_error = false;
+    for raw in nodes_csv.split(',') {
+        let u = raw.trim();
+        if u.is_empty() {
+            continue;
+        }
+        match probe_node(&http_client, u, None, rounds).await {
+            Ok(report) => {
+                if !json_out {
+                    println!(
+                        "{}  score={}  ok={}/{}  avg={:.2}ms  operator={}  role={}  asn={}",
+                        report.url,
+                        report.score,
+                        report.successes,
+                        report.rounds,
+                        report.latency_ms_avg,
+                        report.operator,
+                        report.role,
+                        report.asn
+                    );
+                    for err in &report.errors {
+                        eprintln!("  [probe error] {err}");
+                    }
+                }
+                reports.push(report);
+            }
+            Err(e) => {
+                had_error = true;
+                eprintln!("[ERROR] {u}: {e}");
+            }
+        }
+    }
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&reports).unwrap_or_else(|_| "[]".to_string())
+        );
+    }
+    if had_error {
+        std::process::exit(1);
     }
 }
 

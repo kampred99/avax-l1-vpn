@@ -2,7 +2,7 @@
 
 Dokumen ini menjelaskan penggunaan CLI `dvpn-client` (dan library Rust `dvpn-client`) untuk menemukan node, memeriksa tier wallet, melakukan handshake Hybrid PQ, dan menghasilkan profil WireGuard 1/2/3-hop.
 
-> **Status jujur:** `dvpn-client` sudah mengimplementasikan discovery, handshake hybrid PQ (X25519 + ML-KEM-768 + ML-DSA-65), rendering config WireGuard, **lock escrow on-chain otomatis** (USDC approve + `EscrowVault.lockEscrow` / native DVPN), menulis profil WireGuard ke `--out-dir`, signing voucher EIP-712, dan API library untuk usage/rekey/disconnect. Yang **belum otomatis di CLI**: apply `wg-quick`, loop voucher, dan submit settlement. Detail ada di [Batasan CLI](#8-batasan-cli-saat-ini).
+> **Status jujur:** `dvpn-client` sudah mengimplementasikan discovery, handshake hybrid PQ (X25519 + ML-KEM-768 + ML-DSA-65), rendering config WireGuard, **lock escrow on-chain otomatis** (USDC approve + `EscrowVault.lockEscrow` / native DVPN), menulis profil WireGuard ke `--out-dir`, signing voucher EIP-712, dan API library untuk usage/rekey/disconnect. Yang **belum otomatis di CLI**: apply `wg-quick`, loop voucher, dan submit settlement. Detail ada di [Batasan CLI](#10-batasan-cli-saat-ini).
 
 ---
 
@@ -18,7 +18,7 @@ sudo ./setup.sh client --dry-run -y
 ### Unduh release (Linux x86_64 / aarch64)
 
 ```bash
-VER=v0.3.0
+VER=v0.4.0
 ARCH=linux-x86_64   # atau linux-aarch64
 curl -LO "https://github.com/kampred99/avax-l1-vpn/releases/download/${VER}/avax-l1-dvpn-${VER}-${ARCH}.tar.gz"
 curl -LO "https://github.com/kampred99/avax-l1-vpn/releases/download/${VER}/avax-l1-dvpn-${VER}-${ARCH}.tar.gz.sha256"
@@ -55,7 +55,17 @@ Gunakan untuk memilih hop:
 
 ---
 
-## 3. `wallet-tier` — Klasifikasi Jujur Wallet
+## 3. `probe` — Liveness Bertanda Tangan + Skor Latensi
+
+```bash
+dvpn-client probe --nodes http://node1:8443,http://node2:8443 --rounds 3 --json
+# atau via script benchmark:
+scripts/bench-handshake.sh http://node1:8443 5
+```
+
+Cara kerja: untuk tiap round client mengirim nonce acak ke `GET /v1/probe?nonce=...`, node membalas `ProbeResponse` berisi `nonce`, `timestamp`, `node_mldsa65_pub`, dan `signature` ML-DSA-65 atas transcript `avax-l1-dvpn:probe:v1:<nonce>:<timestamp>`. Client memverifikasi `SHA-256(pub) == pq_identity_hash` dari `/v1/info` dan signature-nya. Skor 0–100 = `70 × success_rate + 30 × latency_bucket` (≤20 ms = 30, ≤50 ms = 20, ≤100 ms = 10, selebihnya 0). Output JSON berisi `latency_ms_min/avg/max`, `successes`, `score`, `errors`. Ini adalah probe liveness terverifikasi (bukan VRF on-chain); skor belum disimpan on-chain.
+
+## 4. `wallet-tier` — Klasifikasi Jujur Wallet
 
 ```bash
 dvpn-client wallet-tier \
@@ -80,7 +90,7 @@ Tier yang mungkin:
 
 ---
 
-## 4. `connect` — Handshake Hybrid PQ & Profil WireGuard
+## 5. `connect` — Handshake Hybrid PQ & Profil WireGuard
 
 ```bash
 dvpn-client connect \
@@ -200,7 +210,7 @@ Catatan:
 
 ---
 
-## 5. `gen-signer` — Ephemeral Session Signer
+## 6. `gen-signer` — Ephemeral Session Signer
 
 ```bash
 dvpn-client gen-signer
@@ -218,7 +228,7 @@ Private key (keep secret, RAM-only in prod): 0x...
 
 ---
 
-## 6. Alur Pembayaran End-to-End (kontrak)
+## 7. Alur Pembayaran End-to-End (kontrak)
 
 CLI saat ini berfokus pada handshake/PQ dan profil WireGuard. Untuk settlement penuh, kontrak menyediakan alur berikut (bisa dilakukan manual via `cast` atau lewat library Rust):
 
@@ -273,7 +283,30 @@ Crate: `dvpn-client`, `dvpn-node`, `dvpn-pqc`, `dvpn-voucher`, `dvpn-wireguard`,
 
 ---
 
-## 7. Troubleshooting
+## 8. `settle` — Submit & Finalize Batch On-Chain (operator)
+
+```bash
+# Ambil antrean dari node, submit ke Settlement.submitBatch
+export DVPN_PROVIDER_KEY=0x...        # private key operator/provider (jangan commit!)
+dvpn-client settle \
+  --batches-url http://127.0.0.1:8443/v1/batches \
+  --batches-token "$DVPN_BATCHES_TOKEN" \
+  --rpc http://127.0.0.1:8545 \
+  --settlement 0xa513E6E4b8f2a923D98304ec87F64353C4D5C853 \
+  --jitter-ms 200
+
+# Setelah DISPUTE_WINDOW lewat, finalize batch (bisa siapa saja):
+dvpn-client settle --rpc http://127.0.0.1:8545 \
+  --settlement 0xa513E6E4b8f2a923D98304ec87F64353C4D5C853 \
+  --provider-private-key "$DVPN_PROVIDER_KEY" \
+  --finalize-batch 0x<batchId>
+```
+
+- `settle` membaca `/v1/batches` (Bearer token), memecah klaim per chunk `MAX_BATCH=64`, hanya mengirim chunk yang `provider`-nya sama dengan alamat key, menghitung `batchId` dari event `BatchSubmitted`, dan mencetak `batchId` + tx hash. `--jitter-ms N` menunda acak 0..N ms per batch untuk mengurangi korelasi timing on-chain.
+- Setelah `finalizeBatch`, reward masuk ke `RewardsDistributor.claimable` (90% provider, 3% validator, 2% security, ~5% treasury) dan bisa ditarik dengan `claimRewards(token)` (lihat library `RpcClient::claim_rewards`).
+- Daemon belum menjalankan `settle` otomatis; jalankan via cron/systemd timer atau operator script.
+
+## 9. Troubleshooting
 
 | Error | Arti / solusi |
 |---|---|
@@ -293,17 +326,21 @@ Crate: `dvpn-client`, `dvpn-node`, `dvpn-pqc`, `dvpn-voucher`, `dvpn-wireguard`,
 | Profil WireGuard tidak connect | Pakai node `--mock-wg=true` atau `wg0` belum terkonfigurasi | Jalankan node `--mock-wg=false` (root) agar `wg0` dibuat dengan kunci persisten; cek `wg show wg0` |
 | `HTTP 429` | Rate limit node per-IP atau terlalu banyak handshake | Ulangi setelah jeda; turunkan frekuensi request |
 | `HTTP 401 ... rekey required` | PSK sesi lebih tua dari `--max-psk-age` | Jalankan `rekey_hop` sebelum batas waktu (`hops_needing_rekey`) |
+| `settle` gagal HTTP 401/403 | Token batches hilang/salah | Pakai `DVPN_BATCHES_TOKEN` dari `/etc/dvpn-node/node.env` |
+| `settle` membuang chunk karena provider mismatch | Key yang dipakai bukan operator node tersebut | Gunakan private key alamat `--operator` node |
+| `probe` error signature/nonce | Node di-tamper atau respons rusak | Jangan percaya node; periksa ulang |
 | `diversity check failed: ... reuses operator / shares endpoint subnet` | Dua hop memakai operator atau subnet IP yang sama | Pilih node dengan operator/ASN/subnet berbeda |
 | `wallet-tier` error RPC | RPC URL/L1 salah atau node belum jalan; `cast chain-id --rpc-url ...` harus `42661` |
 
 ---
 
-## 8. Batasan CLI Saat Ini
+## 10. Batasan CLI Saat Ini
 
 1. **Auto lock escrow sudah ada**, tetapi node belum memverifikasi escrow on-chain sebelum melayani sesi; escrow tetap terkunci on-chain dan bisa di-refund setelah `expiresAt` (permissionless, non-pausable) bila sesi gagal.
    - CLI `connect` bersifat one-shot; untuk sesi panjang gunakan library dan loop `rekey_hop` (node menolak voucher saat PSK melewati `--max-psk-age`, default 300 detik).
-2. `connect` hanya mencetak/menulis profil WireGuard; belum menerapkan `wg-quick up`, belum menjalankan loop voucher tiap 10 MB/60 detik, dan belum memanggil `Settlement.submitBatch`/`finalizeBatch` (pakai library Rust / operator script).
+2. `connect` hanya mencetak/menulis profil WireGuard; belum menerapkan `wg-quick up` dan belum menjalankan loop voucher/settlement otomatis (pakai library Rust + `dvpn-client settle`).
 3. Belum ada dukungan wallet on-chain langsung (EOA/Safe/Quill) selain private key EOA legacy tx; `gen-signer` hanya membuat kunci ephemeral. Verifikasi on-chain memakai `cast`/library.
 4. `--pq-required=true` adalah default; jangan dimatikan untuk penggunaan nyata. Perlindungan post-quantum **on-chain** (Quill ML-DSA precompile) tetap `UPSTREAM DEPENDENCY`.
 5. `--lock-duration` harus di rentang 300..2,592,000 detik; kontrak menolak di luar itu. Jangan gunakan private key payer utama di VPS; gunakan wallet terpisah/env.
 6. Belum ada package desktop/mobile; shared core Rust (`dvpn-pqc`, `dvpn-voucher`, dll.) siap dipakai via FFI di fase berikutnya.
+7. Backlog riset yang belum diimplementasikan: mode cover-traffic/constant-rate, attestation ZK ala VPN0, reputasi on-chain/VRF penuh, verifikasi formal ProVerif/Tamarin, dan desentralisasi validator L1 (lihat `docs/RESEARCH-ARXIV.md`).

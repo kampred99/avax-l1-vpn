@@ -183,6 +183,57 @@ pub struct ServerHello {
     pub signature: Vec<u8>,
 }
 
+/// Signed liveness response for `GET /v1/probe?nonce=...`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProbeResponse {
+    pub nonce: String,
+    pub timestamp: u64,
+    pub suite: String,
+    #[serde(rename = "node_mldsa65_pub", with = "b64_bytes")]
+    pub node_mldsa_pub: Vec<u8>,
+    #[serde(with = "b64_bytes")]
+    pub signature: Vec<u8>,
+}
+
+fn probe_transcript(nonce: &str, timestamp: u64) -> Vec<u8> {
+    format!("avax-l1-dvpn:probe:v1:{nonce}:{timestamp}").into_bytes()
+}
+
+impl NodeIdentity {
+    /// Signs a liveness probe challenge with the node's ML-DSA-65 identity key.
+    pub fn sign_probe(&self, nonce: &str, timestamp: u64) -> Result<ProbeResponse, PqcError> {
+        let transcript = probe_transcript(nonce, timestamp);
+        let signature = self.sign(&transcript)?;
+        Ok(ProbeResponse {
+            nonce: nonce.to_string(),
+            timestamp,
+            suite: SUITE_HYBRID_X25519_MLKEM768.to_string(),
+            node_mldsa_pub: self.public_key_bytes(),
+            signature,
+        })
+    }
+}
+
+/// Verifies a signed liveness probe and optional expected `pqIdentityHash`.
+pub fn verify_probe(
+    resp: &ProbeResponse,
+    expected_identity_hash: Option<&[u8; 32]>,
+) -> Result<(), PqcError> {
+    if resp.suite != SUITE_HYBRID_X25519_MLKEM768 {
+        return Err(PqcError::DowngradeRejected);
+    }
+    if let Some(expected) = expected_identity_hash {
+        let digest = Sha256::digest(&resp.node_mldsa_pub);
+        if digest.as_slice() != expected {
+            return Err(other(
+                "pqc: node ML-DSA-65 identity hash does not match on-chain registry",
+            ));
+        }
+    }
+    let transcript = probe_transcript(&resp.nonce, resp.timestamp);
+    verify_node_signature(&resp.node_mldsa_pub, &transcript, &resp.signature)
+}
+
 /// Generates fresh ephemeral X25519 + ML-KEM-768 keys for a session or rekey epoch.
 pub fn new_client_hello(
     session_id: &str,
@@ -372,6 +423,60 @@ mod tests {
         assert_eq!(a.identity_hash(), b.identity_hash());
         assert_eq!(a.public_key_bytes(), b.public_key_bytes());
         assert_eq!(b.seed(), seed);
+    }
+
+    #[test]
+    fn hybrid_handshake_transcript_binding_rejects_field_tampering() {
+        let node = NodeIdentity::generate().unwrap();
+        let hash = node.identity_hash();
+        let (ephem, ch) = new_client_hello("0xfeed", 1).unwrap();
+        let (sh, psk) = respond_hybrid(&node, &ch).unwrap();
+        assert_eq!(
+            complete_hybrid(&ephem, &ch, &sh, Some(&hash), true).unwrap(),
+            psk
+        );
+
+        // Any tampered ServerHello field must break ML-DSA transcript verification or binding.
+        let mut bad = sh.clone();
+        bad.session_id.push('x');
+        assert!(complete_hybrid(&ephem, &ch, &bad, Some(&hash), true).is_err());
+        let mut bad = sh.clone();
+        bad.rekey_epoch += 1;
+        assert!(complete_hybrid(&ephem, &ch, &bad, Some(&hash), true).is_err());
+        let mut bad = sh.clone();
+        bad.suite = "X25519-ONLY".to_string();
+        assert_eq!(
+            complete_hybrid(&ephem, &ch, &bad, Some(&hash), true).unwrap_err(),
+            PqcError::DowngradeRejected
+        );
+        for mutate in [0usize, 1, 2] {
+            let mut bad = sh.clone();
+            match mutate {
+                0 => bad.x25519_pub[0] ^= 0xff,
+                1 => bad.mlkem_ciphertext[0] ^= 0xff,
+                _ => bad.node_mldsa_pub[0] ^= 0xff,
+            }
+            assert!(complete_hybrid(&ephem, &ch, &bad, Some(&hash), true).is_err());
+        }
+        let mut bad = sh.clone();
+        bad.signature[0] ^= 0xff;
+        assert!(complete_hybrid(&ephem, &ch, &bad, Some(&hash), true).is_err());
+
+        // Wrong expected identity hash fails even with a valid signature.
+        assert!(complete_hybrid(&ephem, &ch, &sh, Some(&[0u8; 32]), true).is_err());
+    }
+
+    #[test]
+    fn signed_liveness_probe_roundtrip_and_tamper_rejection() {
+        let id = NodeIdentity::generate().unwrap();
+        let probe = id.sign_probe("nonce-123", 1_900_000_000).unwrap();
+        let hash = id.identity_hash();
+        verify_probe(&probe, Some(&hash)).unwrap();
+        let mut tampered = probe.clone();
+        tampered.timestamp += 1;
+        assert!(verify_probe(&tampered, Some(&hash)).is_err());
+        let wrong_hash = [0u8; 32];
+        assert!(verify_probe(&probe, Some(&wrong_hash)).is_err());
     }
 
     #[test]

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -323,6 +323,7 @@ impl Server {
     pub fn handler(self: &Arc<Self>) -> Router {
         Router::new()
             .route("/v1/info", get(handle_info))
+            .route("/v1/probe", get(handle_probe))
             .route("/v1/session/connect", post(handle_connect))
             .route("/v1/session/rekey", post(handle_rekey))
             .route("/v1/session/usage", post(handle_usage))
@@ -503,6 +504,30 @@ async fn handle_info(State(s): State<Arc<Server>>) -> Response {
             rates,
         },
     )
+}
+
+#[derive(Deserialize)]
+struct ProbeQuery {
+    nonce: String,
+}
+
+async fn handle_probe(State(s): State<Arc<Server>>, Query(q): Query<ProbeQuery>) -> Response {
+    let nonce = q.nonce;
+    if nonce.is_empty()
+        || nonce.len() > 128
+        || !nonce
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return write_err(
+            StatusCode::BAD_REQUEST,
+            "invalid nonce: use 1..128 chars of [A-Za-z0-9_-]",
+        );
+    }
+    match s.identity.sign_probe(&nonce, now_unix()) {
+        Ok(resp) => write_json(StatusCode::OK, &resp),
+        Err(e) => write_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
 }
 
 async fn handle_connect(State(s): State<Arc<Server>>, body: Bytes) -> Response {

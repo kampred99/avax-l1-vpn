@@ -6,7 +6,7 @@ use axum::http::StatusCode;
 use num_bigint::BigUint;
 
 use dvpn_chain::{RpcClient, WalletTier};
-use dvpn_client::{HopTarget, connect_circuit};
+use dvpn_client::{HopTarget, connect_circuit, probe_node};
 use dvpn_node::{Config, DisconnectRequest, RekeyRequest, Server, TokenRate};
 use dvpn_pqc::{NodeIdentity, new_client_hello};
 use dvpn_voucher::{
@@ -401,6 +401,53 @@ async fn security_regressions_auth_expired_overflow_and_ip_recycling() {
         sess2.hops[0].assigned_ip, first_ip,
         "expected disconnected IP to be recycled"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signed_probe_liveness_and_scoring() {
+    let settlement = parse_address_hex("0x1111111111111111111111111111111111111111").unwrap();
+    let usdc = parse_address_hex("0x3333333333333333333333333333333333333333").unwrap();
+    let op = parse_address_hex("0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").unwrap();
+    let id = NodeIdentity::generate().unwrap();
+    let identity_hash = id.identity_hash();
+    let (_, wg_pub) = generate_keypair().unwrap();
+    let srv = Arc::new(Server::new(
+        base_config(
+            42661,
+            settlement,
+            op,
+            "EXIT",
+            "SG",
+            13335,
+            "198.51.100.20:51820",
+            wg_pub,
+            build_rates(usdc),
+        ),
+        id,
+        Arc::new(MockBackend::new()) as Arc<dyn Backend>,
+    ));
+    let ts = spawn_server(srv).await;
+    let http = reqwest::Client::new();
+    let report = probe_node(&http, &ts.url, Some(&identity_hash), 2)
+        .await
+        .expect("probe");
+    assert_eq!(report.rounds, 2);
+    assert_eq!(report.successes, 2, "errors: {:?}", report.errors);
+    assert!(report.score >= 70.0);
+    assert_eq!(report.operator, format_address(&op));
+    // Wrong expected identity hash must fail before probing.
+    assert!(
+        probe_node(&http, &ts.url, Some(&[0u8; 32]), 1)
+            .await
+            .is_err()
+    );
+    // Invalid nonce rejected by node.
+    let resp = http
+        .get(format!("{}/v1/probe?nonce=bad%20value", ts.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test(flavor = "multi_thread")]

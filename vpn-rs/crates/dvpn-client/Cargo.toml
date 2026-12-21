@@ -19,6 +19,7 @@ dvpn-node = { path = "../dvpn-node" }
 dvpn-pqc = { path = "../dvpn-pqc" }
 dvpn-voucher = { path = "../dvpn-voucher" }
 dvpn-wireguard = { path = "../dvpn-wireguard" }
+getrandom.workspace = true
 hex.workspace = true
 k256.workspace = true
 num-bigint.workspace = true

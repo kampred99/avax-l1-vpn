@@ -6,7 +6,7 @@
 Sovereign **Avalanche L1 (Subnet-EVM, ACP-77/99)** decentralized VPN with:
 - **Dual-Rail Payments:** Native **`DVPN`** (`address(0)`, 18 decimals) + **`USDC`** (ERC-20 via ICTT, 6 decimals)
 - **Hardened Foundry Contracts (`contracts/`):** `ProviderRegistry`, `ProviderStaking`, `EscrowVault` (*non-pausable permissionless refund* + per-token conservation invariants), `ERC1271Adapter` (EOA + Safe + future **Avalanche Quill** ML-DSA smart accounts), `Vouchers` (EIP-712), `Settlement` (idempotent batch max 64 + dispute window), and pull-based `RewardsDistributor`
-- **Rust Node Daemon & Multi-Hop Client (`vpn-rs/`):** kernel **WireGuard** + **Hybrid X25519 + ML-KEM-768** (FIPS 203, RustCrypto `ml-kem`) rotating 256-bit PSK + **ML-DSA-65** (FIPS 204, RustCrypto `ml-dsa`) node authentication + **EIP-712** signing/recovery (`k256` + Keccak-256) + persisted node identity/WireGuard keys + auto-provisioned `wg0` + client on-chain `lockEscrow` (USDC approve/native DVPN) + 1/2/3-hop nested configs + hardened egress `nftables` (RFC1918/CGNAT/control-plane block, client isolation) + control-plane per-IP rate limit, concurrency cap, token-protected `/v1/batches`, fail-closed PSK age + IPv6 leak-safe client profiles
+- **Rust Node Daemon & Multi-Hop Client (`vpn-rs/`):** kernel **WireGuard** + **Hybrid X25519 + ML-KEM-768** (FIPS 203, RustCrypto `ml-kem`) rotating 256-bit PSK + **ML-DSA-65** (FIPS 204, RustCrypto `ml-dsa`) node authentication + **EIP-712** signing/recovery (`k256` + Keccak-256) + persisted node identity/WireGuard keys + auto-provisioned `wg0` + client on-chain `lockEscrow` (USDC approve/native DVPN) + 1/2/3-hop nested configs + hardened egress `nftables` (RFC1918/CGNAT/control-plane block, client isolation, optional allow/block CIDR policy) + control-plane per-IP rate limit, concurrency cap, token-protected `/v1/batches`, fail-closed PSK age + IPv6 leak-safe client profiles + signed ML-DSA liveness `probe` scoring + `settle` CLI (submitBatch/finalizeBatch with timing jitter)
   - Crates: `dvpn-pqc`, `dvpn-voucher`, `dvpn-wireguard`, `dvpn-chain`, `dvpn-firewall`, `dvpn-node` (lib + `dvpn-node` bin), `dvpn-client` (lib + `dvpn-client` bin)
   - Wire format, JSON DTOs, and EIP-712/RFC6979 signatures are byte-for-byte compatible with the original Go implementation (removed from HEAD, preserved in git history commit `262abd2`); cross-language interop (Go client ↔ Rust node and Rust client ↔ Go node) was verified during the port.
 
@@ -24,6 +24,9 @@ sudo ./setup.sh node \
 
 # Client-only install
 sudo ./setup.sh client
+
+# Restricted exit node example (only allow specific destination CIDRs + blocklist)
+sudo ./setup.sh node --settlement 0x... --egress-allow-cidr 1.1.1.0/24,2606:4700::/32 --egress-block-cidr 203.0.113.0/24
 
 # Preview without changing the system
 ./setup.sh node --dry-run -y

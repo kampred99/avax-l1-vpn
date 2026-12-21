@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use k256::ecdsa::SigningKey;
 use num_bigint::BigUint;
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 use dvpn_node::{
     ConnectRequest, ConnectResponse, DisconnectRequest, DisconnectResponse, NodeInfoResponse,
@@ -415,6 +415,135 @@ async fn post_json<In: Serialize + ?Sized, Out: DeserializeOwned>(
         ));
     }
     serde_json::from_slice(&body).map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProbeReport {
+    pub url: String,
+    pub operator: String,
+    pub role: String,
+    pub country_code: String,
+    pub asn: u32,
+    pub wg_endpoint: String,
+    pub pq_identity_hash: String,
+    pub wg_public_key: String,
+    pub rounds: usize,
+    pub successes: usize,
+    pub latency_ms_min: f64,
+    pub latency_ms_avg: f64,
+    pub latency_ms_max: f64,
+    pub score: f64,
+    pub errors: Vec<String>,
+}
+
+fn parse_hash32(s: &str) -> Result<[u8; 32], String> {
+    let raw = hex::decode(s.strip_prefix("0x").unwrap_or(s))
+        .map_err(|e| format!("invalid pq_identity_hash: {e}"))?;
+    raw.as_slice()
+        .try_into()
+        .map_err(|_| "invalid pq_identity_hash length".to_string())
+}
+
+/// Cryptographically probes a node: signed ML-DSA-65 liveness challenge + latency scoring.
+pub async fn probe_node(
+    http_client: &reqwest::Client,
+    control_url: &str,
+    expected_identity_hash: Option<&[u8; 32]>,
+    rounds: usize,
+) -> Result<ProbeReport, String> {
+    let info = fetch_node_info(http_client, control_url).await?;
+    let info_hash = parse_hash32(&info.pq_identity_hash)?;
+    if let Some(expected) = expected_identity_hash
+        && expected != &info_hash
+    {
+        return Err(format!(
+            "node identity hash {} does not match expected",
+            info.pq_identity_hash
+        ));
+    }
+    let rounds = rounds.max(1);
+    let base = control_url.trim_end_matches('/');
+    let mut latencies = Vec::new();
+    let mut errors = Vec::new();
+    for _ in 0..rounds {
+        let mut raw = [0u8; 16];
+        if let Err(e) = getrandom::fill(&mut raw) {
+            errors.push(format!("csprng failure: {e}"));
+            continue;
+        }
+        let nonce = hex::encode(raw);
+        let started = std::time::Instant::now();
+        match http_client
+            .get(format!("{base}/v1/probe?nonce={nonce}"))
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let status = resp.status();
+                let body = resp.bytes().await.map_err(|e| e.to_string())?;
+                if status != reqwest::StatusCode::OK {
+                    errors.push(format!(
+                        "probe HTTP {}: {}",
+                        status.as_u16(),
+                        String::from_utf8_lossy(&body).trim()
+                    ));
+                    continue;
+                }
+                let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                match serde_json::from_slice::<dvpn_pqc::ProbeResponse>(&body) {
+                    Ok(probe) => {
+                        if probe.nonce != nonce {
+                            errors.push("probe nonce mismatch".to_string());
+                            continue;
+                        }
+                        if let Err(e) = dvpn_pqc::verify_probe(&probe, Some(&info_hash)) {
+                            errors.push(format!("probe signature invalid: {e}"));
+                            continue;
+                        }
+                        latencies.push(elapsed_ms);
+                    }
+                    Err(e) => errors.push(format!("decode probe: {e}")),
+                }
+            }
+            Err(e) => errors.push(format!("probe request failed: {e}")),
+        }
+    }
+    let successes = latencies.len();
+    let (min_lat, avg_lat, max_lat) = if latencies.is_empty() {
+        (0.0, 0.0, 0.0)
+    } else {
+        let min = latencies.iter().copied().fold(f64::INFINITY, f64::min);
+        let max = latencies.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let avg = latencies.iter().sum::<f64>() / successes as f64;
+        (min, avg, max)
+    };
+    let latency_score = if avg_lat <= 20.0 {
+        30.0
+    } else if avg_lat <= 50.0 {
+        20.0
+    } else if avg_lat <= 100.0 {
+        10.0
+    } else {
+        0.0
+    };
+    let score = ((successes as f64 / rounds as f64) * 70.0 + latency_score).round();
+    Ok(ProbeReport {
+        url: control_url.to_string(),
+        operator: info.operator,
+        role: info.role,
+        country_code: info.country_code,
+        asn: info.asn,
+        wg_endpoint: info.wg_endpoint,
+        pq_identity_hash: info.pq_identity_hash,
+        wg_public_key: info.wg_public_key,
+        rounds,
+        successes,
+        latency_ms_min: (min_lat * 100.0).round() / 100.0,
+        latency_ms_avg: (avg_lat * 100.0).round() / 100.0,
+        latency_ms_max: (max_lat * 100.0).round() / 100.0,
+        score,
+        errors,
+    })
 }
 
 fn now_unix() -> u64 {
