@@ -18,7 +18,7 @@ sudo ./setup.sh client --dry-run -y
 ### Manual release download (Linux x86_64 / aarch64)
 
 ```bash
-VER=v0.6.0
+VER=v0.6.1
 ARCH=linux-x86_64   # or linux-aarch64
 curl -LO "https://github.com/kampred99/avax-l1-vpn/releases/download/${VER}/avax-l1-dvpn-${VER}-${ARCH}.tar.gz"
 curl -LO "https://github.com/kampred99/avax-l1-vpn/releases/download/${VER}/avax-l1-dvpn-${VER}-${ARCH}.tar.gz.sha256"

@@ -92,3 +92,27 @@ Two mock-wg nodes:
 
 - Full `sudo ./setup.sh node` (systemd services, apt install, nft apply) could not be executed in this WSL environment because sudo requires interactive authentication; `--dry-run` and the relevant component paths (`--init-keys`, nft rules `nft -c`, release download/checksum) were validated individually.
 - The test covers local Anvil and a single-host WSL kernel WireGuard namespace; Fuji/mainnet deployment, cross-VPS NAT/forwarding, multi-hop kernel forwarding, and production TLS reverse proxy remain external/roadmap steps.
+
+
+---
+
+## 7. Follow-up Multi-Hop Lab (3 nodes + client + full settlement)
+
+**Setup:** Anvil L1 + deployed contracts; 3 node processes (`ENTRY` SG/ASN 13335, `MIDDLE` JP/ASN 2516 with `--max-psk-age 5`, `EXIT` US/ASN 64500 with signed policy domains and chaff sink); operators staked/registered/priced on-chain; payer wallet funded with MockUSDC.
+
+| Test | Result |
+|---|---|
+| `wallet-tier` | `CLASSICAL` for payer EOA; `SMART ACCOUNT (ERC-1271)` for Settlement contract |
+| `policy` on Exit | attestation OK (3 domains), proofs for example.com/api.example.com OK |
+| `cover` to Exit chaff sink | 100 packets sent |
+| 3-hop connect (library, expected identity hashes) | 3 hops connected; nested profiles: Entry `/32` (MTU 1420), Middle `/32` (MTU 1340), Exit `0.0.0.0/0, ::/0` (MTU 1260) |
+| Escrow lock (USDC, 3 providers, caps 200k/150k/300k) | `escrowId=1` |
+| Middle PSK stale after 5.5s | First usage attempt rejected `HTTP 401 rekey required: PSK age 6s exceeds 5s` — **bug found:** node used `age > max` while client `hops_needing_rekey` used `>=`; fixed to `age >= max` |
+| Rekey middle hop | `rekey_hop` OK; usage accepted on all 3 hops; disconnect queued 1 claim per node |
+| `settle` per node (token auth) | no-token `401`; submit `1 claim` each, batchIds printed |
+| Advance time 700s + `finalizeBatch` | all 3 finalized OK |
+| `claimable` (USDC) | OP1 `90000`, OP2 `108000`, OP3 `216000` (90% of 100k/120k/240k) |
+| `claimRewards` by OP1 | OP1 USDC balance = `90000` |
+| Refund remaining after expiry | `EscrowVault.refund(1)` OK; remaining `0`; payer USDC balance `540000` (1,000,000 − 650,000 + 190,000 refund) — exact conservation |
+
+**Bug fixed in v0.6.1:** `dvpn-node` PSK age guard changed from `age > max_psk_age_sec` to `age >= max_psk_age_sec`, matching client `Session::hops_needing_rekey` and docs semantics.

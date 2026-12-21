@@ -364,7 +364,7 @@ impl Server {
         let now_secs = now_unix();
         if self.cfg.max_psk_age_sec > 0 {
             let age = now_secs.saturating_sub(sess.last_rekey_at);
-            if age > self.cfg.max_psk_age_sec {
+            if age >= self.cfg.max_psk_age_sec {
                 return Err(format!(
                     "rekey required: PSK age {age}s exceeds {}s",
                     self.cfg.max_psk_age_sec

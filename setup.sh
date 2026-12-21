@@ -9,7 +9,7 @@
 set -euo pipefail
 
 REPO="kampred99/avax-l1-vpn"
-DEFAULT_VERSION="v0.6.0"
+DEFAULT_VERSION="v0.6.1"
 NODE_KEYS_DIR="/var/lib/dvpn-node"
 NODE_ENV_DIR="/etc/dvpn-node"
 NODE_ENV_FILE="${NODE_ENV_DIR}/node.env"

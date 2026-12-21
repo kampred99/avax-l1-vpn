@@ -437,7 +437,7 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "dvpn-chain"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "dvpn-voucher",
  "hex",
@@ -451,7 +451,7 @@ dependencies = [
 
 [[package]]
 name = "dvpn-client"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "axum",
  "clap",
@@ -472,11 +472,11 @@ dependencies = [
 
 [[package]]
 name = "dvpn-firewall"
-version = "0.6.0"
+version = "0.6.1"
 
 [[package]]
 name = "dvpn-node"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "axum",
  "clap",
@@ -495,7 +495,7 @@ dependencies = [
 
 [[package]]
 name = "dvpn-pqc"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "base64",
  "getrandom 0.3.4",
@@ -510,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "dvpn-voucher"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "getrandom 0.3.4",
  "hex",
@@ -521,7 +521,7 @@ dependencies = [
 
 [[package]]
 name = "dvpn-wireguard"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "base64",
  "getrandom 0.3.4",

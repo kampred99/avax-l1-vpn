@@ -2,7 +2,7 @@
 
 This guide covers running the Avalanche L1 dVPN operator daemon (`dvpn-node`) on a Linux VPS: installation, persistent keys, WireGuard, firewall policy, systemd, provider registration, settlement, reputation, verification, and troubleshooting.
 
-> **Honest status:** written for `vpn-rs` v0.6.0. Contracts and daemon are verified locally (unit/E2E, live Anvil, kernel WireGuard tunnel in a network namespace) but **not yet deployed to Fuji/Mainnet and not audited**. Read [Current limitations](#8-current-limitations-pre-production) before carrying real traffic.
+> **Honest status:** written for `vpn-rs` v0.6.1. Contracts and daemon are verified locally (unit/E2E, live Anvil, kernel WireGuard tunnel in a network namespace) but **not yet deployed to Fuji/Mainnet and not audited**. Read [Current limitations](#8-current-limitations-pre-production) before carrying real traffic.
 
 ---
 
@@ -31,7 +31,7 @@ From the repository root (or download `setup.sh` from a release):
 
 ```bash
 sudo ./setup.sh node \
-  --version v0.6.0 \
+  --version v0.6.1 \
   --settlement 0xa513E6E4b8f2a923D98304ec87F64353C4D5C853 \
   --operator 0x70997970C51812dc3A010C7d01b50e0d17dc79C8 \
   --usdc 0x5FbDB2315678afecb367f032d93F642f64180aa3 \
@@ -60,7 +60,7 @@ sudo ./setup.sh node ... --rpc-url http://127.0.0.1:8545 --staking 0x... --regis
 
 ```bash
 # x86_64; use linux-aarch64 on ARM64
-VER=v0.6.0
+VER=v0.6.1
 ARCH=linux-x86_64
 curl -LO "https://github.com/kampred99/avax-l1-vpn/releases/download/${VER}/avax-l1-dvpn-${VER}-${ARCH}.tar.gz"
 curl -LO "https://github.com/kampred99/avax-l1-vpn/releases/download/${VER}/avax-l1-dvpn-${VER}-${ARCH}.tar.gz.sha256"
