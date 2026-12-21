@@ -1,5 +1,8 @@
 # Avalanche L1 dVPN (`avax-l1-vpn`)
 
+[![CI](https://github.com/kampred99/avax-l1-vpn/actions/workflows/ci.yml/badge.svg)](https://github.com/kampred99/avax-l1-vpn/actions/workflows/ci.yml)
+[![Release](https://github.com/kampred99/avax-l1-vpn/actions/workflows/release.yml/badge.svg)](https://github.com/kampred99/avax-l1-vpn/actions/workflows/release.yml)
+
 Sovereign **Avalanche L1 (Subnet-EVM, ACP-77/99)** decentralized VPN with:
 - **Dual-Rail Payments:** Native **`DVPN`** (`address(0)`, 18 decimals) + **`USDC`** (ERC-20 via ICTT, 6 decimals)
 - **Hardened Foundry Contracts (`contracts/`):** `ProviderRegistry`, `ProviderStaking`, `EscrowVault` (*non-pausable permissionless refund* + per-token conservation invariants), `ERC1271Adapter` (EOA + Safe + future **Avalanche Quill** ML-DSA smart accounts), `Vouchers` (EIP-712), `Settlement` (idempotent batch max 64 + dispute window), and pull-based `RewardsDistributor`
@@ -42,7 +45,13 @@ cargo build --release -p dvpn-node -p dvpn-client
 ```
 Boolean flags accept both bare (`--print-nftables`) and explicit values (`--mock-wg=false`, `--pq-required=false`), matching the previous CLI.
 
-### 3. Architecture & L1 Configuration
+### 3. Releases (GitHub Actions)
+Push a `v*` tag (or run the **Release** workflow manually) to build and publish:
+- `dvpn-node` + `dvpn-client` archives for Linux x86_64, Linux aarch64, and macOS aarch64
+- `SHA256SUMS.txt` and per-archive `.sha256` files
+- CI (`ci.yml`) runs Rust fmt/clippy/tests/build and Foundry tests; failed formatting/lint runs trigger the `auto-fix` job, which commits fixes back with the ephemeral `GITHUB_TOKEN` (no token stored in the repo).
+
+### 4. Architecture & L1 Configuration
 - Architecture Blueprint: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - Subnet-EVM Genesis & ICTT Guide: [chain/README.md](chain/README.md)
 - systemd unit for a VPS node: [systemd/dvpn-node.service](systemd/dvpn-node.service)
