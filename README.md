@@ -47,7 +47,7 @@ Boolean flags accept both bare (`--print-nftables`) and explicit values (`--mock
 
 ### 3. Releases (GitHub Actions)
 Push a `v*` tag (or run the **Release** workflow manually) to build and publish:
-- `dvpn-node` + `dvpn-client` archives for Linux x86_64, Linux aarch64, and macOS aarch64
+- `dvpn-node` + `dvpn-client` archives for Linux x86_64 and Linux aarch64
 - `SHA256SUMS.txt` and per-archive `.sha256` files
 - CI (`ci.yml`) runs Rust fmt/clippy/tests/build and Foundry tests; failed formatting/lint runs trigger the `auto-fix` job, which commits fixes back with the ephemeral `GITHUB_TOKEN` (no token stored in the repo).
 
