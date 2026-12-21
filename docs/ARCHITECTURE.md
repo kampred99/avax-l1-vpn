@@ -1,55 +1,55 @@
-# Arsitektur & Spesifikasi Teknis — Avalanche L1 dVPN
+# Architecture & Technical Specification — Avalanche L1 dVPN
 
-**Versi:** `v0.4.0-arch` · **Status:** `PROPOSED` (Belum di-deploy, belum diaudit)
+**Version:** `v0.6.0-arch` · **Status:** `PROPOSED` (not yet deployed to Fuji/Mainnet, not audited)
 
-Dokumen ini merupakan cetak biru teknis untuk membangun jaringan **Decentralized VPN (dVPN)** berbasis **Avalanche L1 (Subnet-EVM, ACP-77/ACP-99)** menggunakan ekosistem **AvaCloud / Avalanche SDK**, kontrak *batch settlement* siap **Post-Quantum Smart Account (ERC-1271 / Quill)**, serta data plane **WireGuard + Hybrid Post-Quantum PSK** yang berkembang bertahap dari **1-hop → 2-hop → 3-hop**.
+This document is the technical blueprint for a **Decentralized VPN (dVPN)** built on **Avalanche L1 (Subnet-EVM, ACP-77/ACP-99)** using the Avalanche CLI/AvaCloud ecosystem, post-quantum-ready batch settlement contracts (ERC-1271 / Quill), and a **WireGuard + Hybrid Post-Quantum PSK** data plane evolving from **1-hop → 2-hop → 3-hop**.
 
-> **Label Status Jujur:** setiap komponen di dokumen ini diberi status eksplisit:
-> `PHASE 1 MVP` (target bangun pertama) · `PHASE 2` · `PHASE 3` · `PROPOSED` · `UPSTREAM DEPENDENCY` (bergantung rilis upstream Avalanche).
-
----
-
-## 1. Tujuan & Prinsip Desain
-
-1. **Tiga Plane Terpisah (Data / Control / Settlement)**
-   - **Data Plane (Off-Chain):** paket trafik internet pengguna **tidak pernah** melewati blockchain dan tidak pernah memerlukan RPC per paket.
-   - **Control Plane (Off-Chain + Indexed On-Chain):** penemuan node, verifikasi identitas node, negosiasi *quote* & *hybrid PQ handshake*, *health probe*, serta pertukaran *bandwidth receipt*.
-   - **Settlement Plane (On-Chain Avalanche L1):** registrasi & staking operator, kustodi `EscrowVault`, *idempotent batch settlement*, *dispute window*, pembagian fee ke *pull-based* `RewardsDistributor`, dan tata kelola validator.
-2. **Pragmatis di Data Plane: Kernel WireGuard + Hybrid Post-Quantum PSK**
-   - Daripada membangun protokol UDP/onion kustom dari nol yang rawan bug MTU/NAT/kriptografi, data plane memakai **WireGuard** (cepat, teruji di kernel Linux/Android/Windows/macOS).
-   - Perlindungan pasca-kuantum (*Harvest Now, Decrypt Later*) dicapai lewat mekanisme **Hybrid X25519 + ML-KEM-768 (FIPS 203)** bergaya Rosenpass di *control plane* untuk merotasi **WireGuard PresharedKey (PSK)** 256-bit secara berkala (tiap 2–5 menit) + identitas node bertanda tangan **ML-DSA-65 (FIPS 204)**.
-3. **Kontrak Pembayaran Aman, Hemat Gas, & Anti-Dana Nyangkut**
-   - **Idempotent Batch Settlement:** operator mengirim hingga `MAX_BATCH = 64` klaim sesi dalam 1 transaksi on-chain; *replay* otomatis gagal (*revert*).
-   - **Non-Pausable Permissionless Refund:** jalur `refund()` di `EscrowVault` **tidak pernah bisa di-pause** dan boleh dipanggil siapa saja setelah `LOCK_TIMEOUT` — dana selalu kembali ke wallet pengirim, tidak bisa disandera operator atau admin.
-   - **Konservasi Dana Ketat & Pull-Based Payout:** dana tetap di kustodi `EscrowVault` selama *dispute window* sebelum ditarik lewat `RewardsDistributor`.
-4. **Quill-Ready sejak Hari Pertama (Tanpa Klaim Berlebihan)**
-   - Semua verifikasi tanda tangan voucher melewati **`ERC1271Adapter.sol`** (`ecrecover` untuk EOA biasa, `ERC-1271` untuk Smart Account seperti Safe / Avalanche **Quill**).
-   - Karena precompile ML-DSA Avalanche Quill (`ava-labs/libevm`) masih berstatus **`UPSTREAM DEPENDENCY`**, aplikasi wajib menampilkan label jujur 3 tier wallet: `CLASSICAL` (EOA/ECDSA), `HYBRID`, dan `POST-QUANTUM SMART ACCOUNT`.
-5. **Isolasi Identitas & Klaim Privasi yang Jujur**
-   - Identitas **Validator L1** dipisahkan total dari identitas **Operator VPN Node** (proses, kunci, dan *staking* terpisah).
-   - **Batasan jujur:** arsitektur multi-hop VPN melindungi dari pemantauan node tunggal/ISP lokal, namun **tidak menjamin anonimitas penuh terhadap *global passive adversary*** yang memantau seluruh lalu lintas internet secara bersamaan.
+> **Honest status labels:** every component carries an explicit status:
+> `PHASE 1 MVP` · `PHASE 2` · `PHASE 3` · `PROPOSED` · `UPSTREAM DEPENDENCY` (blocked on Avalanche upstream release).
 
 ---
 
-## 2. Gambaran Arsitektur Sistem (3-Plane)
+## 1. Goals & Design Principles
+
+1. **Three Separate Planes (Data / Control / Settlement)**
+   - **Data Plane (Off-Chain):** user internet traffic **never** touches the blockchain and never needs per-packet RPC.
+   - **Control Plane (Off-Chain + Indexed On-Chain):** node discovery, node identity verification, quote negotiation & hybrid PQ handshake, health probing, and bandwidth receipt exchange.
+   - **Settlement Plane (On-Chain Avalanche L1):** operator registration & staking, `EscrowVault` custody, idempotent batch settlement, dispute window, pull-based `RewardsDistributor`, and validator governance.
+2. **Pragmatic Data Plane: Kernel WireGuard + Hybrid Post-Quantum PSK**
+   - The data plane uses **WireGuard** (fast, kernel-tested) instead of a custom onion protocol.
+   - Harvest-Now-Decrypt-Later (HNDL) protection uses **Hybrid X25519 + ML-KEM-768 (FIPS 203)** in the control plane to rotate the 256-bit WireGuard PresharedKey (PSK) periodically, plus **ML-DSA-65 (FIPS 204)** node identity signatures.
+3. **Safe, Gas-Efficient Payment Contracts**
+   - **Idempotent Batch Settlement:** operators submit up to `MAX_BATCH = 64` session claims in one transaction; replay reverts automatically.
+   - **Non-Pausable Permissionless Refund:** `EscrowVault.refund()` is **never pausable** and callable by anyone after `LOCK_TIMEOUT`, returning funds to the payer wallet.
+   - **Strict Conservation & Pull-Based Payout:** funds stay in `EscrowVault` during the dispute window, then move via `RewardsDistributor`.
+4. **Quill-Ready from Day One (No Overclaiming)**
+   - All voucher signature verification goes through **`ERC1271Adapter.sol`** (`ecrecover` low-S for EOAs, `ERC-1271` for Smart Accounts such as Safe / Avalanche **Quill**).
+   - Because Avalanche Quill ML-DSA precompile (`ava-labs/libevm`) remains an **`UPSTREAM DEPENDENCY`**, clients must display three honest wallet tiers: `CLASSICAL` (EOA/ECDSA), `HYBRID`, and `POST-QUANTUM SMART ACCOUNT`.
+5. **Identity Isolation & Honest Privacy Claims**
+   - **L1 Validator** identity is fully separated from **VPN Node Operator** identity (separate processes, keys, stakes).
+   - Honest limitation: multi-hop VPN protects against a single-node/local ISP observer, but **does not guarantee full anonymity against a global passive adversary** monitoring all internet traffic. Cover traffic is an opt-in MVP, not a guarantee of constant-rate resistance.
+
+---
+
+## 2. System Architecture (3-Plane)
 
 ```mermaid
 flowchart LR
-  subgraph Client["Client App (CLI -> Desktop / Mobile)"]
+  subgraph Client["Client (CLI -> Desktop / Mobile)"]
     W["Wallet (EOA / Safe / Quill) + Ephemeral Signer"]
     PQ_C["Hybrid PQ Handshake (X25519 + ML-KEM-768)"]
     WG_C["WireGuard Tunnel (1-Hop -> Nested Multi-Hop)"]
-    SDK_C["@avalanche-sdk/client"]
+    CLI_C["dvpn-client CLI / Rust core"]
   end
 
   subgraph DataPlane["VPN Data Plane (Off-Chain, Encrypted UDP)"]
-    E["Entry Node (Lihat IP Client Saja)"]
-    M["Middle Node (Phase 3 - Lihat Hop Saja)"]
-    X["Exit Node (Lihat Tujuan Internet Saja)"]
+    E["Entry Node (sees client IP only)"]
+    M["Middle Node (Phase 3 - sees hop only)"]
+    X["Exit Node (sees internet destinations only)"]
   end
 
   subgraph AvaxL1["Avalanche L1 (Subnet-EVM, ACP-77/99)"]
-    REG["ProviderRegistry + ProviderStaking"]
+    REG["ProviderRegistry + ProviderStaking + ProviderReputation"]
     ESC["EscrowVault (Non-Pausable Refund)"]
     ADP["ERC1271Adapter (EOA + Safe/Quill)"]
     SET["Settlement (Batch Max 64 + Dispute Window)"]
@@ -57,15 +57,9 @@ flowchart LR
     VM["ValidatorManager (PoA -> PoS via Warp)"]
   end
 
-  subgraph Infra["AvaCloud & Interchain"]
-    CK["@avalanche-sdk/chainkit (Indexer & Node Catalog)"]
-    IC["@avalanche-sdk/interchain (AWM / ICTT Bridge)"]
-  end
-
-  SDK_C -->|lockEscrow / refund| ESC
-  SDK_C -->|query node & reputation| CK
-  CK -->|index events| AvaxL1
-  IC -->|bridge USDC / AVAX| AvaxL1
+  CLI_C -->|lockEscrow / refund| ESC
+  CLI_C -->|settle submitBatch / finalizeBatch| SET
+  CLI_C -->|probe / policy| E
   PQ_C <-->|ML-DSA-65 Auth + Rotating PSK| E
   PQ_C <-->|ML-DSA-65 Auth + Rotating PSK| X
   WG_C <==>|WireGuard + PQ PSK| E
@@ -80,296 +74,226 @@ flowchart LR
 
 ---
 
-## 3. Spesifikasi Avalanche L1 & Ekosistem SDK
+## 3. Avalanche L1 & Ecosystem SDK
 
-| Parameter | Spesifikasi Target | Status |
+| Parameter | Target Specification | Status |
 |---|---|---|
-| **Execution VM** | `Subnet-EVM` (1 sovereign Avalanche L1, tanpa custom VM) | `PHASE 1 MVP` |
-| **Native Gas Coin** | `DVPN` (18 desimal, *fixed max supply* dicetak penuh di genesis ke pool vesting/treasury/rewards; **tanpa minting precompile**) | `PROPOSED` |
-| **Block Time & Gas** | `1–2 detik`, `minBaseFee` rendah agar `lockEscrow` & `submitBatch` < `$0.001` | `PHASE 1 MVP` |
-| **Validator Set** | **ACP-99 `ValidatorManager`** (PoA internal 3–5 validator awal → transisi bertahap ke PoS `NativeTokenStakingManager` via Warp P-Chain) | `PHASE 1 -> 3` |
-| **Biaya Operasional Validator** | Biaya P-Chain AVAX berkelanjutan (ACP-77) dibaca dinamis dari parameter live — **tidak di-hardcode** | `PROPOSED` |
+| **Execution VM** | `Subnet-EVM` (one sovereign Avalanche L1, no custom VM) | `PHASE 1 MVP` |
+| **Native Gas Coin** | `DVPN` (18 decimals, fixed max supply pre-minted at genesis; **no minting precompile**) | `PROPOSED` |
+| **Block Time & Gas** | `1–2s`, low `minBaseFee` so `lockEscrow` & `submitBatch` cost < `$0.001` | `PHASE 1 MVP` |
+| **Validator Set** | **ACP-99 `ValidatorManager`** (initial 3–5 PoA internal validators → gradual transition to PoS `NativeTokenStakingManager` via Warp P-Chain) | `PHASE 1 -> 3` |
+| **Validator Operating Cost** | Continuous P-Chain AVAX fee (ACP-77) read dynamically from live parameters — never hardcoded | `PROPOSED` |
 | **Post-Quantum Accounts** | **Avalanche Quill** (ML-DSA FIPS 204 precompile + ERC-1271 + Safe) via `ERC1271Adapter.sol` | `UPSTREAM DEPENDENCY` |
-| **Interoperability** | **AWM + ICTT** (`@avalanche-sdk/interchain`) untuk bridge `USDC` / aset C-Chain ↔ L1 | `PHASE 2` |
-| **Indexer & Data API** | **`@avalanche-sdk/chainkit`** untuk direktori node aktif, status escrow, dan metrik | `PHASE 2` |
-
-### Pemetaan Avalanche SDK (`developers.avacloud.io`)
-- **`@avalanche-sdk/client`**: interaksi RPC/tx oleh Client App & Node Daemon (`lockEscrow`, `refund`, `submitBatch`, `finalizeBatch`, `claimRewards`).
-- **`@avalanche-sdk/chainkit`**: katalog Provider aktif, filter negara/ASN/tarif, histori sesi, dan webhook monitoring tanpa membangun indexer manual.
-- **`@avalanche-sdk/interchain`**: bridge aset dari Avalanche C-Chain ke L1 dVPN via ICTT.
+| **Interoperability** | **AWM + ICTT** (`@avalanche-sdk/interchain`) to bridge `USDC` / C-Chain assets ↔ L1 | `PHASE 2` |
+| **Indexer & Data API** | `@avalanche-sdk/chainkit` for active provider directory, escrow status, metrics | `PHASE 2` |
 
 ---
 
-## 4. Arsitektur Smart Contract (On-Chain, Foundry)
+## 4. Smart Contract Architecture (On-Chain, Foundry)
 
-Kontrak dipecah secara modular agar mudah diaudit, memiliki pemisahan tanggung jawab ketat, dan mengikuti invarian keamanan *conservation of funds*.
+Contracts live in `contracts/` (Solidity `^0.8.24`, Foundry tests: invariant, unit, and quorum reputation tests).
 
-### 4.1 `ProviderRegistry.sol` & `ProviderStaking.sol`
-Mengelola pendaftaran operator VPN, jaminan stake, dan kapabilitas peran.
-
-```solidity
-// Role bitmask: 1 = ENTRY, 2 = MIDDLE, 4 = EXIT (bisa kombinasi, mis. 7 = semua)
-struct ProviderInfo {
-    address operator;           // Pemilik & penerima payout
-    bytes32 wgPublicKey;        // Curve25519 WireGuard public key
-    bytes32 pqIdentityHash;     // Hash ML-DSA-65 & ML-KEM-768 public key bundle
-    string  endpoint;           // "ip-atau-domain:51820"
-    bytes2  countryCode;        // ISO-3166 alpha-2 (mis. "SG", "JP", "NL")
-    uint32  asn;                // Autonomous System Number (untuk diversity check)
-    uint8   roleMask;           // Bitmask ENTRY | MIDDLE | EXIT
-    uint96  pricePerGbWei;      // Tarif per 1 GiB
-    uint96  minEscrowWei;       // Deposit minimum
-    uint32  maxPeers;           // Kapasitas peer paralel
-    bool    active;
-}
-```
-
-- **Syarat Aktif:** `stakedAmount >= MIN_PROVIDER_STAKE`.
-- **Unbonding Delay:** `UNBOND_DELAY` (kandidat: `7 hari`) wajib `>= DISPUTE_WINDOW` agar jaminan tetap bisa di-*slash* bila ada sengketa pada batch terakhir sebelum operator keluar.
-- **Isolasi Validator:** kontrak `ProviderStaking` terpisah penuh dari `ValidatorManager` L1.
-
----
+### 4.1 `ProviderRegistry.sol`, `ProviderStaking.sol`, `ProviderReputation.sol`
+Manage operator registration, collateral, capabilities, and reliability reputation.
+- Role bitmask: `1 = ENTRY`, `2 = MIDDLE`, `4 = EXIT` (combined e.g. `7 = ALL`).
+- Activation requires `stakedAmount >= MIN_PROVIDER_STAKE`; unbonding delay (`UNBOND_DELAY = 7 days`) must be `>= DISPUTE_WINDOW` so stake can still be slashed for disputes on the last batch before exit.
+- Dual-rail pricing per token (`tokenPricing[operator][token]`).
+- `ProviderReputation`: quorum-attested reliability reports per `(provider, epoch)` producing `scoreBps` (0..10000) from signed-probe success and latency buckets; owner-managed attestors (MVP, not full VRF).
 
 ### 4.2 `EscrowVault.sol` (Single Emitter & Non-Pausable Refund)
-Satu-satunya kontrak kustodi dana sesi dan satu-satunya *emitter* event escrow.
-
-```solidity
-enum EscrowState { None, Locked, Active, Settled, Refunded, DisputeHold }
-
-struct EscrowRecord {
-    EscrowState state;
-    address     payer;              // Penerima refund sisa dana
-    address     sessionSigner;      // Ephemeral key (EOA) atau Smart Account (ERC-1271)
-    bytes32     circuitHash;        // Hash unik sesi/sirkuit
-    bytes32     quoteHash;          // Hash quote: daftar hop + tarif per hop yang dikunci
-    address[]   providers;          // 1 hop (MVP), 2 hop (Phase 2), atau 3 hop (Phase 3)
-    uint96[]    hopMaxWei;          // Plafon pembayaran tiap hop sesuai quote (anti-ambigu)
-    uint96      amountWei;          // Total dana terkunci
-    uint96      claimedTotalWei;    // Total sudah dibukukan ke Settlement (belum keluar)
-    uint96      paidOutWei;         // Total sudah dipindah ke RewardsDistributor
-    uint96      refundedWei;        // Total sudah dikembalikan ke payer
-    uint96      heldWei;            // Dana dibekukan karena sengketa aktif
-    uint64      lockedAt;
-    uint64      expiresAt;          // Batas timeout refund (mis. lockedAt + LOCK_TIMEOUT)
-}
-```
-
-**Invarian Wajib (Diuji via Foundry Fuzz/Invariant Tests):**
-1. **Konservasi Per-Escrow:** `amountWei == claimedTotalWei + refundedWei + heldWei + remainingWei` pada setiap blok.
-2. **Konservasi Global:** `address(this).balance == totalLockedWei - totalPaidOutWei - totalRefundedWei`.
-3. **Permissionless Non-Pausable Refund:** fungsi `refund(escrowId)` **sengaja tidak memakai modifier `whenNotPaused`**. Setelah `block.timestamp > expiresAt`, siapa saja boleh memicu pengembalian `remainingWei` langsung ke `record.payer`.
-4. **Anti-Bait-and-Switch Multi-Hop:** tarif & plafon tiap hop (`hopMaxWei[i]`) dikunci di `quoteHash` sejak pembukaan sesi, sehingga tidak ada ambiguitas pembagian fee ketika 2 atau 3 operator dengan tarif pasar berbeda digabung dalam 1 sirkuit.
-
----
+Sole custodian of session funds and sole escrow event emitter.
+- `EscrowState`: `Locked -> Active -> Settled / Refunded / DisputeHold`.
+- Conservation per escrow: `amountWei == claimedTotalWei + refundedWei + heldWei + remainingWei`.
+- Global conservation per token: `address(this).balance / ERC20 balance == totalLocked - totalPaidOut - totalRefunded`.
+- `refund(escrowId)` deliberately has **no `whenNotPaused`**; after `expiresAt`, anyone can trigger refund of remaining funds to `record.payer`.
+- Multi-hop anti-bait-and-switch: per-hop caps (`hopCap[escrowId][provider]`) locked at session open; `lockEscrow` requires 1..3 providers with no duplicates and non-zero caps, duration 5 minutes..30 days.
+- Supported payment tokens: native `DVPN` (`address(0)`) and ERC-20 `USDC`.
 
 ### 4.3 `ERC1271Adapter.sol` (Quill & Post-Quantum Ready)
-Gerbang tunggal verifikasi tanda tangan voucher dari `sessionSigner`:
-
-```solidity
-interface ISignatureGate {
-    function isValidSignature(
-        address signer,
-        bytes32 digest,
-        bytes calldata signature
-    ) external view returns (bool);
-}
-```
-
-- Jika `signer.code.length == 0` (EOA klasik): verifikasi via `ecrecover` (termasuk proteksi *malleability* `s <= secp256k1n/2`).
-- Jika `signer.code.length > 0` (Smart Account): panggil `IERC1271(signer).isValidSignature(digest, signature)` dan cek `magicValue == 0x1626ba7e`.
-- **Keuntungan:** begitu Avalanche resmi merilis precompile ML-DSA (**Quill**), pengguna langsung bisa memakai Post-Quantum Smart Account tanpa memigrasi `EscrowVault` maupun `Settlement`.
-
----
+Single signature-verification gate for voucher `sessionSigner`:
+- EOA (`code.length == 0`): `ecrecover` with `s <= secp256k1n/2`, `v ∈ {27,28}` (malleability rejection).
+- Smart Account (`code.length > 0`): `IERC1271(signer).isValidSignature(digest, signature)` must return `0x1626ba7e`.
+- When Avalanche Quill ML-DSA precompile ships, PQ smart accounts work without migrating `EscrowVault`/`Settlement`.
 
 ### 4.4 `Vouchers.sol` & `Settlement.sol` (Idempotent Batch Settlement)
-Mengelola verifikasi *cumulative voucher* off-chain dan penyelesaian massal per operator.
-
+Cumulative EIP-712 vouchers per `(sessionId, provider)`:
 ```solidity
-// Ditandatangani EIP-712 oleh sessionSigner untuk tiap hop secara independen
 struct VoucherClaim {
-    bytes32 sessionId;              // circuitHash
-    address provider;               // Hop spesifik (Entry / Middle / Exit)
-    uint64  nonce;                  // Monotonik naik: 1, 2, 3, ...
-    uint64  bytesUsed;              // Total kumulatif bytes (tx + rx) terverifikasi
-    uint96  cumulativeAmountWei;    // Nilai kumulatif payable (<= hopMaxWei)
-    uint64  expiry;                 // Batas validitas voucher
-    uint16  pricingVersion;         // Versi tabel/aturan harga
-    bytes   signature;              // Tanda tangan EOA atau ERC-1271 (Safe/Quill)
+    bytes32 sessionId;
+    address provider;
+    address token;
+    uint64  nonce;
+    uint64  bytesUsed;
+    uint256 cumulativeAmount;
+    uint64  expiry;
+    uint16  pricingVersion;
+    bytes   signature;
 }
 ```
-
-**Mekanisme Batch Settlement & Dispute Window:**
-1. **`submitBatch(VoucherClaim[] calldata claims, bytes32 receiptsRoot)`**:
-   - Dibatasi maksimal **`MAX_BATCH = 64`** sesi per transaksi agar konsumsi gas deterministik dan terukur.
-   - **Atomik & Idempoten:** `batchId` adalah hash isi batch; replay batch atau `(sessionId, provider)` yang sudah *settled* otomatis *revert* tanpa memindahkan dana apa pun.
-   - Verifikasi tiap klaim: tanda tangan via `ERC1271Adapter`, monotonisitas `nonce`, `cumulativeAmountWei <= hopMaxWei`, dan sisa escrow cukup.
-   - **Credit-Only saat Submit:** batch hanya membukukan klaim di `EscrowVault`; dana **tetap di `EscrowVault`** selama `DISPUTE_WINDOW` (kandidat: `3 hari`, atau lebih pendek di testnet mis. `10 menit`).
-2. **`disputeBatch(batchId, proof)`**:
-   - Selama `DISPUTE_WINDOW` masih terbuka, client/watcher bisa mengajukan bukti sengketa (mis. voucher lebih baru/invalid) untuk membekukan dana ke `DisputeHold`.
-3. **`finalizeBatch(batchId)`**:
-   - Setelah `DISPUTE_WINDOW` berlalu tanpa sengketa yang dikabulkan, `EscrowVault` memindahkan dana *payable* ke `RewardsDistributor` dengan pembagian kandidat:
-     - **90% ke Provider** (kredit *pull-based* ke operator terkait).
-     - **10% ke Protocol Pools** (kandidat: 5% Treasury, 3% Validator Rewards, 2% Security/Audit Reserve).
-   - Sisa dana escrow yang tidak terpakai (`escrowAmount - totalClaimed`) otomatis bebas untuk di-refund ke `payer`.
-
----
+- `submitBatch(claims[], receiptsRoot)`: max 64 claims; atomic & idempotent; verifies EIP-712 digest via `ERC1271Adapter`, provider/token consistency, expiry, monotonic nonce, escrow cap, session signer; credits claims in escrow without immediate payout.
+- `disputeBatch(batchId, disputeRef)`: payer or owner during `DISPUTE_WINDOW`; puts claims on hold.
+- `finalizeBatch(batchId)`: after `DISPUTE_WINDOW`; pays escrow claims to `RewardsDistributor` with 90% provider, 3% validator pool, 2% security pool, remainder (~5%) treasury.
+- Unused escrow remainder stays refundable to the payer after expiry.
 
 ### 4.5 `RewardsDistributor.sol` (Pull-Based Payout)
-- Menyimpan saldo klaim terpisah per `operator` dan per `pool`.
-- Operator menarik penghasilan kapan saja lewat `claimRewards()` (pola *pull over push*), melindungi kontrak `Settlement` dari kegagalan transfer ke alamat kontrak penerima yang jahat/revert.
+Tracks claimable balances per account and token; operators/pools pull with `claimRewards(token)`, isolating `Settlement` from reverting recipients.
 
 ---
 
-## 5. Kriptografi Data Plane & Multi-Hop Routing
+## 5. Data Plane Cryptography & Multi-Hop Routing
 
-### 5.1 Suite Kriptografi v1 (Hybrid Post-Quantum di Atas WireGuard)
+### 5.1 Crypto Suite v1 (Hybrid Post-Quantum over WireGuard)
 
-| Fungsi | Pilihan v1 | Status | Catatan |
+| Function | v1 Choice | Status | Notes |
 |---|---|---|---|
-| **Tunnel Transport & AEAD** | **WireGuard** (Noise IKpsk2, ChaCha20-Poly1305, BLAKE2s) | `PHASE 1 MVP` | Berjalan di kernel OS; performa & NAT traversal sudah teruji |
-| **Post-Quantum Key Exchange** | **Hybrid X25519 + ML-KEM-768** (FIPS 203) → `HKDF-SHA-256` → WireGuard 256-bit `PSK` | `PHASE 2` | Rotasi PSK tiap 2–5 menit bergaya Rosenpass; proteksi *Harvest Now, Decrypt Later* |
-| **Identitas Node & Handshake Auth** | **ML-DSA-65** (FIPS 204) | `PHASE 2` | Tanda tangan metadata node & respons handshake control plane |
-| **Replay Protection** | WireGuard built-in sliding window + voucher `nonce` monotonik | `PHASE 1 MVP` | Mencegah *packet replay* dan *voucher replay* |
-| **Post-Quantum Smart Account** | **Avalanche Quill** (ML-DSA on-chain via `ERC1271Adapter`) | `UPSTREAM DEPENDENCY` | Aktif otomatis saat precompile resmi rilis di Subnet-EVM |
+| **Transport & AEAD** | **WireGuard** (Noise IKpsk2, ChaCha20-Poly1305, BLAKE2s) | `PHASE 1 MVP` | Runs in the OS kernel; proven performance & NAT traversal |
+| **Post-Quantum Key Exchange** | **Hybrid X25519 + ML-KEM-768** (FIPS 203) → `HKDF-SHA-256` → 256-bit WireGuard PSK | `PHASE 1 MVP` (implemented) | Rosenpass-style PSK rotation; node enforces max PSK age (default 300s, fail-closed) |
+| **Node Identity & Auth** | **ML-DSA-65** (FIPS 204) + signed liveness probes | `PHASE 1 MVP` (implemented) | Node signs handshake transcript and probe challenges with persistent identity |
+| **Replay Protection** | WireGuard sliding window + monotonic voucher `nonce` + rekey epoch | `PHASE 1 MVP` | Prevents packet replay, voucher replay, stale-epoch rekey |
+| **Post-Quantum Smart Account** | **Avalanche Quill** (ML-DSA on-chain via `ERC1271Adapter`) | `UPSTREAM DEPENDENCY` | Activates automatically when official precompile ships in Subnet-EVM |
 
-> **Aturan Keras Kriptografi:** dilarang menulis implementasi PQC (ML-KEM / ML-DSA) dari nol. Selalu gunakan pustaka teraudit/standar (mis. `ml-kem` / `ml-dsa` RustCrypto, `liboqs`, atau `rosenpass`) dan wajib menerapkan *downgrade protection* (client mode `PQ_REQUIRED` menolak fallback ke klasik).
+> **Hard Crypto Rule:** never implement PQC (ML-KEM / ML-DSA) from scratch. Use audited/standard libraries (RustCrypto `ml-kem`/`ml-dsa`, etc.) and enforce downgrade protection (`PQ_REQUIRED` rejects classical fallback).
 
-### 5.2 Evolusi Multi-Hop Bertahap
+### 5.2 Multi-Hop Evolution
 
-| Mode | Topologi | Apa yang Diketahui Tiap Node | Target |
+| Mode | Topology | What Each Node Learns | Target |
 |---|---|---|---|
-| **1-Hop (`LOW_LATENCY`)** | `Client ──▶ Exit` | Exit tahu IP client & tujuan (cocok untuk kecepatan/MVP) | `PHASE 1 MVP` |
-| **2-Hop (`BALANCED_PRIVACY`)** | `Client ──▶ Entry ──▶ Exit` (Nested WireGuard) | Entry tahu IP client saja; Exit tahu tujuan internet saja | `PHASE 2` |
-| **3-Hop (`HIGH_ANONYMITY`)** | `Client ──▶ Entry ──▶ Middle ──▶ Exit` | Pemisahan penuh + aturan *diversity* (beda Negara, beda ASN, beda Operator) + opsi *cover traffic* (default OFF) | `PHASE 3` |
+| **1-Hop (`LOW_LATENCY`)** | `Client ──▶ Exit` | Exit sees client IP & destinations (fastest, MVP) | `PHASE 1 MVP` |
+| **2-Hop (`BALANCED_PRIVACY`)** | `Client ──▶ Entry ──▶ Exit` (nested WireGuard) | Entry sees client IP only; Exit sees destinations only | `PHASE 1/2` (renderer/tests implemented) |
+| **3-Hop (`HIGH_ANONYMITY`)** | `Client ──▶ Entry ──▶ Middle ──▶ Exit` | Full separation + diversity rules (different country/ASN/operator/subnet) + optional cover traffic (default OFF) | `PHASE 3` |
 
 ---
 
-## 6. Alur Sesi End-to-End (Handshake, PQ PSK, Metering & Batch Settlement)
+## 6. End-to-End Session Flow
 
 ```mermaid
 sequenceDiagram
-  participant C as Client App
+  participant C as Client
   participant L1 as Avalanche L1 (Escrow & Settlement)
   participant N as Node Daemon (Entry / Exit)
   participant WG as WireGuard Engine
 
-  C->>L1: 1. lockEscrow(circuitHash, quoteHash, providers[], hopMaxWei[])
-  L1-->>C: EscrowLocked (escrowId, finalized ~1-2s)
-  C->>N: 2. POST /v1/session/connect (escrowId, clientWgPub, mlKemPub, sig)
-  N->>L1: 3. Verifikasi Escrow Active & hopMaxWei cocok
-  N-->>C: 4. Balas ML-KEM ciphertext + ML-DSA-65 sig + serverWgPub + assignedIP
-  Note over C,N: Kedua sisi turunkan 256-bit PQ PSK = HKDF(X25519 || ML-KEM-768)
-  N->>WG: 5. wg set wg0 peer <clientWgPub> preshared-key <PSK> allowed-ips 10.66.x.y/32
-  Note over C,WG: Tunnel WireGuard aktif (rotasi PQ PSK tiap 2-5 menit, trafik 100% off-chain)
-  loop Setiap +10 MB atau 60 detik (per hop)
-    WG-->>N: Baca counter bytes (tx + rx)
-    N->>C: Kirim UsageChallenge(sessionId, nonce, bytesUsed)
-    C->>N: Balas signed VoucherClaim (EIP-712 / ERC-1271)
-    Note over N: Jika client telat balas > 2 siklus -> cabut peer WG
+  C->>L1: 1. lockEscrow(circuitHash, quoteHash, token, sessionSigner, providers[], hopMaxAmounts[], duration)
+  L1-->>C: EscrowLocked (escrowId, ~1-2s finality)
+  C->>N: 2. POST /v1/session/connect (escrowId implicitly via circuitHash, clientWgPub, mlKemPub, auth sig)
+  N->>N: 3. Verify control auth signature, client hello suite/keys
+  N-->>C: 4. ML-KEM ciphertext + ML-DSA-65 sig + serverWgPub + assignedIP
+  Note over C,N: Both derive 256-bit PQ PSK = HKDF(X25519 || ML-KEM-768, transcript)
+  N->>WG: 5. wg set wg0 peer clientWgPub preshared-key PSK allowed-ips 10.66.x.y/32
+  Note over C,WG: Tunnel active (PSK rotation; traffic 100% off-chain)
+  loop Every +10 MB or 60s (per hop)
+    WG-->>N: Read byte counters (wg show dump)
+    N->>C: UsageChallenge(sessionId, nonce, bytesUsed)
+    C->>N: Signed VoucherClaim (EIP-712 / ERC-1271)
+    Note over N: Missing >2 cycles or stale PSK -> reject/remove peer
   end
   C->>N: 6. Disconnect + final VoucherClaim
-  N->>WG: 7. Hapus peer & hapus PSK dari RAM
-  N->>L1: 8. submitBatch(claims[1..64], receiptsRoot) (periodik, hemat gas)
-  L1->>L1: Verifikasi via ERC1271Adapter + mulai DISPUTE_WINDOW
-  N->>L1: 9. finalizeBatch(batchId) setelah dispute window selesai
-  L1-->>N: Kredit 90% ke RewardsDistributor (pull claimRewards)
-  L1-->>C: Sisa escrow bebas di-refund ke payer
+  N->>WG: 7. Remove peer and PSK from RAM
+  N->>L1: 8. submitBatch(claims[1..64], receiptsRoot) via dvpn-client settle
+  L1->>L1: Verify via ERC1271Adapter + start DISPUTE_WINDOW
+  N->>L1: 9. finalizeBatch(batchId) after dispute window
+  L1-->>N: Credit 90% to RewardsDistributor (pull claimRewards)
+  L1-->>C: Remaining escrow refundable to payer
 ```
 
-**Kenapa mekanisme ini seimbang secara ekonomi?**
-- **Risiko maksimal Node:** maksimal 10 MB trafik tak terbayar jika client mendadak kabur sebelum menandatangani voucher terakhir.
-- **Risiko maksimal Client:** node tidak bisa menagih lebih dari `cumulativeAmountWei` yang ditandatangani client (client membandingkan dengan counter lokal interface WireGuard-nya dengan toleransi overhead header ~5–8%) dan tidak bisa melebihi `hopMaxWei`.
-- **Anti Dana Nyangkut:** jika node mati total sebelum `submitBatch`, siapa saja dapat memanggil `refund(escrowId)` setelah `expiresAt` (jalur non-pausable).
+Why this is economically balanced:
+- **Max node risk:** up to ~10 MB unpaid if a client suddenly disappears before signing the last voucher.
+- **Max client risk:** a node cannot charge more than the signed cumulative amount and `hopMaxAmounts[i]`.
+- **Anti stuck funds:** if a node dies before `submitBatch`, anyone can call `refund(escrowId)` after `expiresAt` (non-pausable path).
 
 ---
 
-## 7. Privasi, Keamanan & Anti-Abuse
+## 7. Privacy, Security & Anti-Abuse
 
-| Aspek | Risiko | Mitigasi Teknis |
+| Aspect | Risk | Technical Mitigation |
 |---|---|---|
-| **Korelasi Wallet ↔ Sesi** | Alamat wallet utama publik mengaitkan user dengan node tertentu | Gunakan **ephemeral `sessionSigner`** baru tiap sesi + dukungan *relayer/paymaster* & *blind-voucher* (Phase 3) |
-| **Log Trafik Node** | Node jahat menyimpan IP asal & riwayat situs user | Daemon *stateless/RAM-only* (hanya simpan counter bytes & voucher terakhir, tanpa disk log trafik) + **2-Hop/3-Hop** dengan aturan *ASN & operator diversity* |
-| **Abuse / DMCA di Exit Node** | Trafik spam SMTP, port scanning, atau DDoS membuat IP VPS operator diblokir | Firewall *egress* default di daemon Exit Node: blokir port SMTP (`25`, `465`, `587`), rate-limit SYN/UDP flood, dan profil kategori node (*restricted* vs *open*) |
-| **Sybil / Fake Node** | Node mendaftar murah lalu tidak meneruskan trafik | Wajib `MIN_PROVIDER_STAKE` + *unbonding* 7 hari + *health prober* berkala (latensi, throughput, uptime) |
-| **Kompromi Kunci Kuantum Masa Depan** | Penyerang merekam trafik hari ini untuk didekripsi di masa depan (*HNDL*) | Rotasi **WireGuard PSK** via **Hybrid X25519 + ML-KEM-768** + kesiapan **Quill (ERC-1271)** untuk akun on-chain |
-| **DoS / Dana Disandera Admin** | Bug kontrak atau admin jahat mem-pause kontrak saat dana user terkunci | `EscrowVault.refund()` **tidak bisa di-pause** dan **permissionless**; `RewardsDistributor` memakai pola **pull-based** |
+| **Wallet ↔ Session correlation** | Main wallet address links user to a specific path | Ephemeral `sessionSigner` per session + relayer/blind-voucher roadmap (Phase 3); `settle --jitter-ms` for timing correlation reduction |
+| **Node traffic logs** | Malicious node stores client IP/history | Stateless/RAM-only daemon (only counters & last voucher; no traffic logs) + 2/3-hop with ASN/operator/subnet diversity |
+| **Exit abuse / DMCA** | Spam, port scanning, DDoS on operator IP | Hardened egress nftables: SMTP block, RFC1918/CGNAT/link-local/multicast blocks, client isolation, control-port block, SYN rate limit, optional allow/block CIDR policies, auth-chaff sink |
+| **Sybil / fake nodes** | Cheap nodes that don't forward | `MIN_PROVIDER_STAKE` + 7-day unbonding + health/liveness probes + quorum-attested `ProviderReputation` (VRF upgrade planned) |
+| **DoS on VPN / control plane** | Flooding can deny handshakes or data transfer | Per-IP token-bucket rate limit, concurrent handshake cap, 1 MiB body cap, kernel WireGuard + firewall; reverse proxy/TLS recommended |
+| **VPN client leaks** | IPv6/DNS/WebRTC bypass | Dual-stack `AllowedIPs (0.0.0.0/0, ::/0)`, DNS only on inner hop, no outer default route, env-based payer key, `0600` key/config files |
+| **Session manipulation** | Connection-tracking abuse between clients | Client-to-client drop, invalid conntrack drop, per-client isolation rules, internal-range blocks |
+| **Future quantum decryption** | HNDL on recorded traffic | Hybrid X25519+ML-KEM-768 PSK rotation (fail-closed PSK age) + ML-DSA-65 node auth + Quill-ready ERC-1271 |
+| **Funds hostage / admin pause** | Contract bug or malicious admin pauses while user funds locked | `EscrowVault.refund()` non-pausable & permissionless; pull-based `RewardsDistributor`; `finalizeBatch` not blocked by pause |
 
 ---
 
-## 8. Struktur Repositori Target
+## 8. Repository Layout
 
 ```text
 avax-l1-vpn/
-├── docs/
-│   └── ARCHITECTURE.md              # Dokumen spesifikasi ini
+├── setup.sh                          # one-command installer (node/client/validator)
 ├── chain/
-│   ├── genesis.json                 # Konfigurasi Subnet-EVM (chainId, feeConfig, fixed supply)
-│   └── avalanche-l1.json            # Konfigurasi avalanche-cli / ACP-77 & ACP-99
-├── contracts/                       # Foundry project (Solidity 0.8.24+)
+│   ├── genesis.json                  # Subnet-EVM genesis (chainId 42661, fixed 21M DVPN dev alloc)
+│   ├── avalanche-l1.json             # ACP-77/99 & ICTT metadata
+│   └── README.md
+├── contracts/                        # Foundry project (Solidity 0.8.24)
 │   ├── src/
-│   │   ├── registry/
-│   │   │   ├── ProviderRegistry.sol
-│   │   │   └── ProviderStaking.sol
-│   │   ├── payments/
-│   │   │   ├── EscrowVault.sol
-│   │   │   ├── Vouchers.sol
-│   │   │   ├── Settlement.sol
-│   │   │   └── RewardsDistributor.sol
-│   │   └── account/
-│   │       └── ERC1271Adapter.sol   # EOA + Safe + Quill-ready gate
-│   └── test/
-│       ├── EscrowInvariant.t.sol    # Fuzz/invariant konservasi dana & non-pausable refund
-│       └── BatchSettlement.t.sol    # Idempotency, dispute window, multi-hop cap
-└── vpn-rs/                          # Rust workspace: node daemon + client library/CLI
-    ├── crates/
-    │   ├── dvpn-pqc/                # Hybrid X25519 + ML-KEM-768 & ML-DSA-65 handshake + HKDF PSK
-    │   ├── dvpn-voucher/            # EIP-712 voucher digest, low-S sign/recover, control auth
-    │   ├── dvpn-wireguard/          # Wrapper `wg set`/`wg show dump`, mock backend, config render
-    │   ├── dvpn-chain/              # JSON-RPC client, wallet-tier inspection, on-chain verify
-    │   ├── dvpn-firewall/           # Egress anti-abuse rules (nftables)
-    │   ├── dvpn-node/               # Axum control plane /v1/session/* + `dvpn-node` binary
-    │   └── dvpn-client/             # Discover, nested WG session, auto-sign voucher + CLI
-    └── Cargo.toml
-├── systemd/dvpn-node.service        # VPS operator unit
-└── (client Desktop GUI / Mobile direncanakan Phase 3 di atas `dvpn-client` crate)
+│   │   ├── registry/                 # ProviderRegistry, ProviderStaking, ProviderReputation
+│   │   ├── payments/                 # EscrowVault, Vouchers, Settlement, RewardsDistributor
+│   │   ├── account/                  # ERC1271Adapter
+│   │   ├── common/                   # Ownable2Step, Pausable, ReentrancyGuard, SafeTransferLib
+│   │   └── mocks/                    # MockUSDC
+│   ├── script/Deploy.s.sol
+│   └── test/                         # unit/invariant/quorum reputation tests
+├── vpn-rs/                           # Rust workspace (7 crates)
+│   └── crates/
+│       ├── dvpn-pqc/                 # Hybrid X25519+ML-KEM-768, ML-DSA-65 identity, signed probes
+│       ├── dvpn-voucher/             # EIP-712 voucher digest, low-S sign/recover, control auth
+│       ├── dvpn-wireguard/           # wg CLI backend, mock backend, dump parser, config renderer
+│       ├── dvpn-chain/               # JSON-RPC, wallet tier, tx/ABI (lockEscrow, settle, reputation)
+│       ├── dvpn-firewall/            # Hardened nftables generator (+ allow/block policy)
+│       ├── dvpn-node/                # Axum control plane + policy/probe/voucher/batch APIs
+│       └── dvpn-client/              # 1/2/3-hop client lib + CLI (probe/policy/connect/settle/etc.)
+├── formal/                           # TLA+ bounded model + TLC runner
+├── scripts/                          # bench-handshake.sh
+├── systemd/dvpn-node.service
+├── docs/
+│   ├── ARCHITECTURE.md
+│   ├── RUN-NODE.md
+│   ├── JOIN-VALIDATOR.md
+│   ├── CLIENTS.md
+│   └── RESEARCH-ARXIV.md
+└── .github/workflows/                # CI (Rust + Foundry + auto-fix) & Release
 ```
 
 ---
 
-## 9. Estimasi Biaya Infrastruktur
+## 9. Infrastructure Cost Estimates
 
-| Lingkungan | Komponen | Estimasi Biaya |
+| Environment | Components | Estimated Cost |
 |---|---|---|
-| **Lokal / Devnet** | `avalanche-cli` + Foundry + 1 Exit Node lokal/VPS test | **$0 / bulan** |
-| **Fuji Testnet** | Avalanche L1 di Fuji + AvaCloud testnet tier + 2–3 VPS node (Entry/Exit) | **$15–$30 / bulan** (hanya sewa VPS node) |
-| **Mainnet Awal (Self-Hosted)** | 3 Validator L1 (3 VPS 8 vCPU / 16 GB RAM) + RPC + biaya dinamis P-Chain AVAX (ACP-77) | **~$150–$300 / bulan** + P-Chain AVAX |
-| **Mainnet Managed (AvaCloud)** | Managed validators, RPC, Explorer, ChainKit, & ICTT Bridge | Sesuai paket AvaCloud |
+| **Local / Devnet** | `avalanche-cli` + Foundry + 1 local Exit Node | **$0 / month** |
+| **Fuji Testnet** | Avalanche L1 on Fuji + AvaCloud testnet tier + 2–3 VPS nodes | **$15–$30 / month** (VPS only) |
+| **Initial Mainnet (Self-Hosted)** | 3 L1 validators (3 VPS 8 vCPU / 16 GB RAM) + RPC + dynamic P-Chain AVAX (ACP-77) | **~$150–$300 / month** + P-Chain AVAX |
+| **Managed Mainnet (AvaCloud)** | Managed validators, RPC, Explorer, ChainKit, ICTT Bridge | AvaCloud plan |
 
 ---
 
-## 10. Roadmap Implementasi Bertahap
+## 10. Roadmap
 
-### Fase 1 — Proof of Concept 1-Hop End-to-End (1–2 Minggu)
-- [ ] Inisialisasi L1 Subnet-EVM lokal via `avalanche-cli` (fixed supply native `DVPN`, tanpa minting precompile).
-- [ ] Bangun & uji lengkap smart contract di Foundry: `ProviderRegistry`, `ProviderStaking`, `EscrowVault` (invarian konservasi + non-pausable refund), `ERC1271Adapter`, `Vouchers`, `Settlement` (batch maks 64 + dispute window), dan `RewardsDistributor`.
-- [ ] Bangun `node-daemon` minimal di 1 VPS Linux + WireGuard (`wg0`) yang otomatis `add/remove peer`, metering bytes, dan mengirim *batch settlement*.
-- [ ] Bangun `client-cli` 1-hop untuk *lock escrow* → konek WireGuard → browsing nyata lewat VPS → *rolling voucher* tiap 10 MB → disconnect & verifikasi payout + refund sisa dana.
+### Phase 1 — 1-Hop End-to-End PoC
+- [x] Foundry contracts: `ProviderRegistry`, `ProviderStaking`, `EscrowVault` (conservation invariants + non-pausable refund), `ERC1271Adapter`, `Vouchers`, `Settlement` (batch 64 + dispute window), `RewardsDistributor`, `ProviderReputation`.
+- [x] Rust node daemon + client: persistent keys, kernel WireGuard provisioning, Hybrid PQ PSK handshake/rekey, voucher settlement, escrow locking, probe/policy/reputation, cover traffic MVP.
+- [x] Local 1-hop kernel WireGuard tunnel end-to-end verified (ping gateway through hybrid PQ PSK).
+- [ ] Deploy L1 locally via `avalanche-cli` and run real multi-hop tunnel with multiple operators.
 
-### Fase 2 — Fuji Testnet, Hybrid Post-Quantum PSK & 2-Hop (2–4 Minggu)
-- [ ] Deploy L1 ke **Avalanche Fuji Testnet**, hubungkan **ChainKit** (katalog node) & **ICTT Bridge** (`@avalanche-sdk/interchain`).
-- [ ] Aktifkan **Hybrid X25519 + ML-KEM-768** + tanda tangan **ML-DSA-65** untuk rotasi **WireGuard PSK** berkala (proteksi HNDL tanpa meninggalkan performa kernel WireGuard).
-- [ ] Tambah dukungan **2-Hop Nested WireGuard** (`Client → Entry → Exit`) dengan *quote* plafon per hop terpisah.
-- [ ] Aktifkan firewall *egress* anti-abuse dan *health prober* otomatis (latensi, throughput, uptime).
+### Phase 2 — Fuji Testnet, Hybrid PQC & 2-Hop
+- [ ] Deploy L1 to **Avalanche Fuji Testnet**, connect **ChainKit** & **ICTT Bridge** (`@avalanche-sdk/interchain`).
+- [ ] Productionize automatic PSK rekey scheduling in a long-running client/service (node fail-closed enforcement ready).
+- [ ] Automate 2-hop forwarding/NAT across independent operators; automated settlement timer.
+- [ ] Enable exit-node anti-abuse default profile and health prober automation.
 
-### Fase 3 — 3-Hop, Quill PQ Smart Account & Kesiapan Mainnet
-- [ ] Tambah mode **3-Hop (`HIGH_ANONYMITY`)** dengan aturan *ASN/country/operator diversity* dan opsi *cover traffic* (default OFF).
-- [ ] Aktifkan dukungan penuh **Avalanche Quill** di `ERC1271Adapter` begitu rilis resmi Subnet-EVM/libevm menyertakan precompile ML-DSA.
-- [ ] Audit keamanan smart contract & handshake kriptografi, transisi validator PoA → PoS, serta rilis aplikasi Desktop GUI (Tauri) / Mobile.
+### Phase 3 — 3-Hop, Quill PQ Smart Account & Mainnet Readiness
+- [ ] 3-hop (`HIGH_ANONYMITY`) with ASN/country/operator/subnet diversity and opt-in cover traffic / constant-rate shaping.
+- [ ] Full **Avalanche Quill** support in `ERC1271Adapter` when official Subnet-EVM/libevm ships the ML-DSA precompile.
+- [ ] Security audit of contracts & handshake, PoA → PoS validator transition, Desktop GUI (Tauri) / Mobile clients, ZK TLS attestation, VRF reputation, ProVerif/Tamarin proofs.
 
 ---
 
-## 11. Keputusan Desain yang Sudah Dikunci (`v0.3.0`)
+## 11. Locked Design Decisions (`v0.6.0`)
 
-1. **Mata Uang Pembayaran Sesi (Dual-Rail):** mendukung **keduanya** — native coin **`DVPN`** (`address(0)`, 18 desimal) **dan** stablecoin **`USDC`** (ERC-20 via bridge ICTT, 6 desimal). `EscrowVault`, `Vouchers`, `Settlement`, dan `RewardsDistributor` memisahkan saldo & invarian konservasi per alamat token.
-2. **Bahasa `node-daemon` & `client-cli`:** dibangun dalam **Rust** (`vpn-rs/`, workspace 7 crate) memanfaatkan RustCrypto `ml-kem` (ML-KEM-768 FIPS 203), RustCrypto `ml-dsa` (ML-DSA-65 FIPS 204), `x25519-dalek` + `hkdf`, `k256` + `sha3` (EIP-712 low-S), `num-bigint`, `axum`/`tokio` untuk control plane, `reqwest` untuk JSON-RPC/HTTP, serta integrasi langsung Linux WireGuard (`wg`). Implementasi Go sebelumnya (`vpn-go/`, commit `262abd2`) digantikan setelah port dengan format wire/DTO/EIP-712 yang kompatibel byte-for-byte dan uji interoperabilitas lintas bahasa.
-3. **Target Implementasi Penuh:** seluruh fondasi dibangun sekaligus — konfigurasi Avalanche L1 (`chain/`), kontrak Foundry lengkap dengan unit & invariant tests (`contracts/`), serta daemon node + client CLI Rust lengkap dengan unit & test E2E (`vpn-rs/`).
+1. **Dual-Rail Payment Currency:** support both native `DVPN` (`address(0)`, 18 decimals) and `USDC` (ERC-20 via ICTT, 6 decimals). `EscrowVault`, `Vouchers`, `Settlement`, and `RewardsDistributor` separate balances and conservation invariants per token.
+2. **Node Daemon & Client Language:** **Rust** (`vpn-rs/`, workspace of 7 crates) using RustCrypto `ml-kem` (FIPS 203), RustCrypto `ml-dsa` (FIPS 204), `x25519-dalek` + `hkdf`, `k256` + `sha3` (low-S EIP-712), `num-bigint`, `axum`/`tokio` for the control plane, `reqwest` for JSON-RPC/HTTP, and direct Linux WireGuard (`wg`). The original Go implementation (`vpn-go/`, commit `262abd2`) was replaced after a port preserving wire/DTO/EIP-712 byte compatibility; cross-language interop was verified.
+3. **Full Implementation Target:** all foundations built together — Avalanche L1 configuration (`chain/`), Foundry contracts with unit/invariant tests (`contracts/`), Rust node daemon + client CLI with unit/E2E tests (`vpn-rs/`), one-command installer (`setup.sh`), CI/CD release pipeline, formal TLA+ model, and research notes.

@@ -270,7 +270,16 @@ async fn main() {
         }
     };
     if args.chaff_port > 0 {
-        let bind = format!("0.0.0.0:{}", args.chaff_port);
+        let bind = if args.mock_wg {
+            format!("127.0.0.1:{}", args.chaff_port)
+        } else {
+            let ip = args.wg_address.split('/').next().unwrap_or("10.66.0.1");
+            if ip.contains(':') {
+                format!("[{ip}]:{}", args.chaff_port)
+            } else {
+                format!("{ip}:{}", args.chaff_port)
+            }
+        };
         match tokio::net::UdpSocket::bind(&bind).await {
             Ok(sock) => {
                 eprintln!("chaff sink listening on udp://{bind}");

@@ -1,25 +1,25 @@
-# Panduan Klien dVPN (`dvpn-client`)
+# dVPN Client Guide (`dvpn-client`)
 
-Dokumen ini menjelaskan penggunaan CLI `dvpn-client` (dan library Rust `dvpn-client`) untuk menemukan node, memeriksa tier wallet, melakukan handshake Hybrid PQ, dan menghasilkan profil WireGuard 1/2/3-hop.
+This guide covers the `dvpn-client` CLI (and the Rust `dvpn-client` library) for node discovery, signed liveness probes, exit-policy verification, wallet-tier inspection, Hybrid PQ handshake, WireGuard profiles 1/2/3-hop, on-chain escrow locking, settlement submission, cover traffic, and reputation reporting.
 
-> **Status jujur:** `dvpn-client` sudah mengimplementasikan discovery, handshake hybrid PQ (X25519 + ML-KEM-768 + ML-DSA-65), rendering config WireGuard, **lock escrow on-chain otomatis** (USDC approve + `EscrowVault.lockEscrow` / native DVPN), menulis profil WireGuard ke `--out-dir`, signing voucher EIP-712, dan API library untuk usage/rekey/disconnect. Yang **belum otomatis di CLI**: apply `wg-quick`, loop voucher, dan submit settlement. Detail ada di [Batasan CLI](#13-batasan-cli-saat-ini).
+> **Honest status:** `dvpn-client` implements discovery, signed ML-DSA probe scoring, signed Merkle policy verification, Hybrid PQ handshake (X25519 + ML-KEM-768 + ML-DSA-65), WireGuard profile rendering, automatic on-chain escrow locking (USDC approve + `EscrowVault.lockEscrow` / native DVPN), `--out-dir` profile writing, EIP-712 voucher signing, `settle` (submitBatch/finalizeBatch), `cover` chaff traffic, and `report`/`reputation`. What is **not automatic in the CLI**: applying `wg-quick`, the rolling voucher loop, and automatic settlement scheduling. See [CLI limitations](#13-cli-limitations).
 
 ---
 
-## 1. Instalasi
+## 1. Installation
 
-### Opsi cepat: `setup.sh client`
+### Quick install with `setup.sh`
 
 ```bash
-sudo ./setup.sh client            # install dependency client + dvpn-node/dvpn-client
+sudo ./setup.sh client            # installs client dependencies + dvpn-node/dvpn-client
 sudo ./setup.sh client --dry-run -y
 ```
 
-### Unduh release (Linux x86_64 / aarch64)
+### Manual release download (Linux x86_64 / aarch64)
 
 ```bash
-VER=v0.5.0
-ARCH=linux-x86_64   # atau linux-aarch64
+VER=v0.6.0
+ARCH=linux-x86_64   # or linux-aarch64
 curl -LO "https://github.com/kampred99/avax-l1-vpn/releases/download/${VER}/avax-l1-dvpn-${VER}-${ARCH}.tar.gz"
 curl -LO "https://github.com/kampred99/avax-l1-vpn/releases/download/${VER}/avax-l1-dvpn-${VER}-${ARCH}.tar.gz.sha256"
 sha256sum -c "avax-l1-dvpn-${VER}-${ARCH}.tar.gz.sha256"
@@ -28,7 +28,7 @@ sudo install -m 0755 "avax-l1-dvpn-${VER}-${ARCH}/dvpn-client" /usr/local/bin/dv
 dvpn-client --help
 ```
 
-### Build dari source
+### Build from source
 
 ```bash
 git clone https://github.com/kampred99/avax-l1-vpn.git
@@ -37,35 +37,52 @@ cargo build --release --locked -p dvpn-client
 sudo install -m 0755 target/release/dvpn-client /usr/local/bin/dvpn-client
 ```
 
-Butuh kernel WireGuard (`wireguard-tools`) jika ingin mengaktifkan tunnel dari config yang dihasilkan.
+Kernel WireGuard (`wireguard-tools`) is needed to bring up generated tunnel profiles.
 
 ---
 
-## 2. `discover` — Cek Node & Rate
+## 2. `discover` — Inspect Nodes & Rates
 
 ```bash
 dvpn-client discover --nodes http://node1.example:8443,http://node2.example:8443
 ```
 
-Output JSON per node berisi: `operator`, `role`, `country_code`, `asn`, `wg_public_key`, `wg_endpoint`, `pq_suite`, `pq_identity_hash`, dan `rates` (DVPN + USDC).
+Per-node JSON: `operator`, `role`, `country_code`, `asn`, `wg_public_key`, `wg_endpoint`, `pq_suite`, `pq_identity_hash`, `rates` (DVPN + USDC), and optional `policy` (signed Merkle exit-policy attestation).
 
-Gunakan untuk memilih hop:
-- **2-hop/3-hop:** pastikan `asn` antar-hop berbeda (client menolak ASN duplikat non-nol dengan `diversity check failed`).
-- Simpan `pq_identity_hash` untuk verifikasi terhadap `ProviderRegistry.getProvider(operator).pqIdentityHash` on-chain.
+Use it to pick hops:
+- **2-hop/3-hop:** ensure distinct `asn` (non-zero), distinct `operator`, and distinct IPv4 `/24` endpoint subnet; the client rejects duplicates with `diversity check failed`.
+- Store `pq_identity_hash` to compare against `ProviderRegistry.getProvider(operator).pqIdentityHash` on-chain.
 
 ---
 
-## 3. `probe` — Liveness Bertanda Tangan + Skor Latensi
+## 3. `probe` — Signed Liveness + Latency Score
 
 ```bash
 dvpn-client probe --nodes http://node1:8443,http://node2:8443 --rounds 3 --json
-# atau via script benchmark:
+# or benchmark script:
 scripts/bench-handshake.sh http://node1:8443 5
 ```
 
-Cara kerja: untuk tiap round client mengirim nonce acak ke `GET /v1/probe?nonce=...`, node membalas `ProbeResponse` berisi `nonce`, `timestamp`, `node_mldsa65_pub`, dan `signature` ML-DSA-65 atas transcript `avax-l1-dvpn:probe:v1:<nonce>:<timestamp>`. Client memverifikasi `SHA-256(pub) == pq_identity_hash` dari `/v1/info` dan signature-nya. Skor 0–100 = `70 × success_rate + 30 × latency_bucket` (≤20 ms = 30, ≤50 ms = 20, ≤100 ms = 10, selebihnya 0). Output JSON berisi `latency_ms_min/avg/max`, `successes`, `score`, `errors`. Ini adalah probe liveness terverifikasi (bukan VRF on-chain); skor belum disimpan on-chain.
+How it works: each round the client sends a random nonce to `GET /v1/probe?nonce=...`; the node replies with `ProbeResponse` containing `nonce`, `timestamp`, `node_mldsa65_pub`, and an ML-DSA-65 signature over `avax-l1-dvpn:probe:v1:<nonce>:<timestamp>`. The client verifies `SHA-256(pub) == pq_identity_hash` from `/v1/info` and the signature. Score 0–100 = `70 × success_rate + 30 × latency_bucket` (≤20 ms = 30, ≤50 ms = 20, ≤100 ms = 10, else 0). JSON output includes `latency_ms_min/avg/max`, `successes`, `score`, `errors`. This is a verified liveness probe (not on-chain VRF); scores are not stored on-chain unless submitted by an attestor (see `report`).
 
-## 4. `wallet-tier` — Klasifikasi Jujur Wallet
+---
+
+## 4. `policy` — Verify Signed Exit-Policy Attestation (Merkle Allowlist)
+
+```bash
+dvpn-client policy --nodes http://node:8443 --domains example.com,docs.example.com
+```
+
+If the node runs with `--policy-domains-file domains.txt`, it signs the Merkle root of its allowed-domain list with its ML-DSA-65 identity and advertises it at `/v1/info.policy`. The client verifies:
+1. `SHA-256(node_mldsa65_pub) == pq_identity_hash`
+2. ML-DSA-65 signature over `avax-l1-dvpn:policy:v1:<merkle_root>`
+3. For each `--domains`, fetch a proof from `GET /v1/policy/proof?domain=...` and verify it against the root.
+
+This is a VPN0-style MVP attestation (signed policy + Merkle membership), **not a ZK proof**; enforcement remains at the node firewall (CIDR/SMTP/isolation/allow-block policy).
+
+---
+
+## 5. `wallet-tier` — Honest Wallet Classification
 
 ```bash
 dvpn-client wallet-tier \
@@ -81,16 +98,16 @@ Address  : 0x...
 Tier     : CLASSICAL (EOA/ECDSA — quantum-vulnerable)
 ```
 
-Tier yang mungkin:
-- `CLASSICAL (EOA/ECDSA — quantum-vulnerable)` — kode kosong (`eth_getCode` = `0x`).
-- `SMART ACCOUNT (ERC-1271 — Quill-ready; PQ requires upstream ML-DSA precompile)` — ada bytecode kontrak (Safe/Quill).
-- `POST-QUANTUM SMART ACCOUNT (Quill ML-DSA verified)` — konstanta tersedia; aktif otomatis setelah precompile ML-DSA resmi Avalanche dirilis (`UPSTREAM DEPENDENCY`).
+Possible tiers:
+- `CLASSICAL (EOA/ECDSA — quantum-vulnerable)` — empty code (`eth_getCode` = `0x`).
+- `SMART ACCOUNT (ERC-1271 — Quill-ready; PQ requires upstream ML-DSA precompile)` — contract bytecode present (Safe/Quill).
+- `POST-QUANTUM SMART ACCOUNT (Quill ML-DSA verified)` — constant defined; activates once the official Avalanche ML-DSA precompile ships (`UPSTREAM DEPENDENCY`).
 
-`wallet-tier` hanya membaca `eth_chainId` + `eth_getCode`, tidak mengklaim status PQ yang belum terverifikasi.
+`wallet-tier` only reads `eth_chainId` + `eth_getCode`; it never overclaims unverified PQ status.
 
 ---
 
-## 5. `connect` — Handshake Hybrid PQ & Profil WireGuard
+## 6. `connect` — Hybrid PQ Handshake & WireGuard Profiles
 
 ```bash
 dvpn-client connect \
@@ -103,42 +120,42 @@ dvpn-client connect \
   --pq-required=true
 ```
 
-| Flag | Default | Fungsi |
+| Flag | Default | Purpose |
 |---|---|---|
-| `--nodes` | `http://127.0.0.1:8443` | Daftar URL hop berurutan, dipisah koma (1, 2, atau 3 hop) |
-| `--chain-id` | `42661` | Chain ID L1 untuk domain EIP-712 |
-| `--settlement` | `0x0…0001` | Alamat `Settlement.sol` |
-| `--currency` | `usdc` | `usdc` (ERC-20) atau lainnya untuk native `DVPN` |
-| `--usdc` | `0x5FbD…0aa3` | Alamat USDC di L1 (dipakai jika `--currency usdc`) |
-| `--hop-cap` | `500000` | Plafon escrow per hop dalam satuan dasar token (wei DVPN / 1e-6 USDC) |
-| `--pq-required` | `true` | Tolak fallback klasik; wajibkan X25519+ML-KEM-768 |
-| `--rpc` | `http://127.0.0.1:8545` | RPC L1 untuk `lockEscrow` |
-| `--escrow-vault` | — | Alamat `EscrowVault.sol` (wajib saat lock escrow) |
-| `--payer-private-key` | env `DVPN_PAYER_KEY` | Private key wallet pembayar; mengaktifkan lock escrow on-chain |
-| `--lock-duration` | `3600` | Durasi escrow dalam detik (kontrak: 300..2592000) |
-| `--out-dir` | — | Tulis profil WireGuard tiap hop (`dvpn-hop-N.conf`, mode 0600) |
+| `--nodes` | `http://127.0.0.1:8443` | Ordered comma-separated hop URLs (1, 2, or 3 hops) |
+| `--chain-id` | `42661` | L1 chain ID for the EIP-712 domain |
+| `--settlement` | `0x0…0001` | `Settlement.sol` address |
+| `--currency` | `usdc` | `usdc` (ERC-20) or anything else for native `DVPN` |
+| `--usdc` | `0x5FbD…0aa3` | USDC address on L1 (used with `--currency usdc`) |
+| `--hop-cap` | `500000` | Per-hop escrow cap in base units (wei DVPN / 1e-6 USDC) |
+| `--pq-required` | `true` | Reject classical fallback; require X25519+ML-KEM-768 |
+| `--rpc` | `http://127.0.0.1:8545` | L1 RPC URL for `lockEscrow` |
+| `--escrow-vault` | — | `EscrowVault.sol` address (required when escrow locking) |
+| `--payer-private-key` | env `DVPN_PAYER_KEY` | Payer wallet private key; enables on-chain lock escrow |
+| `--lock-duration` | `3600` | Escrow duration in seconds (contract range `300..2592000`) |
+| `--out-dir` | — | Write WireGuard hop profiles (`dvpn-hop-N.conf`, mode `0600`) |
 
-Boolean menerima `--pq-required=false` maupun `--pq-required`. Untuk produksi, set `DVPN_PAYER_KEY` lewat environment (bukan argumen `--payer-private-key`) agar private key tidak terlihat di daftar proses/shell history.
+Booleans accept `--pq-required=false` or bare `--pq-required`. In production set `DVPN_PAYER_KEY` via environment instead of `--payer-private-key` to keep the key out of shell history/process list.
 
-### Alur yang terjadi
+### Flow
 
-1. Client membuat ephemeral `sessionSigner` (secp256k1) baru di memori.
-2. **Jika `--payer-private-key` / `DVPN_PAYER_KEY` diset:**
-   - Preflight `GET /v1/info` tiap node untuk mengambil alamat `operator` (daftar `providers`) dan membuat `quoteHash`.
-   - `session_id` = `circuitHash` yang dikirim ke escrow.
-   - Rail USDC: kirim `approve(EscrowVault, total)` lalu `EscrowVault.lockEscrow(...)`; rail native DVPN: kirim `lockEscrow(...)` dengan `value = total`.
-   - Tunggu receipt dan cetak `Escrow locked: escrowId=... tx=...`.
-3. Per hop: `GET /v1/info` → cek diversity ASN → generate kunci WireGuard X25519 → `POST /v1/session/connect` dengan `ClientHello` (X25519 + ML-KEM-768) + tanda tangan kontrol `connect` (EIP-712/Keccak domain `avax-l1-dvpn:ctrl:v1`).
-4. Node membalas `ServerHello` berisi ciphertext ML-KEM-768, public key ML-DSA-65, dan tanda tangan transcript; client memverifikasi `pq_identity_hash` (jika diharapkan), signature ML-DSA-65, lalu menurunkan PSK WireGuard 256-bit via HKDF-SHA-256.
-5. Client mencetak profil `wg-quick` tiap hop; jika `--out-dir` diset, file `dvpn-hop-1.conf`, `dvpn-hop-2.conf`, ... ditulis dengan permission `0600`.
-6. **Leak protection:** hop internal selalu memakai `AllowedIPs = 0.0.0.0/0, ::/0` sehingga IPv6 tidak bocor lewat tunnel IPv4-only (paket IPv6 di-blackhole bila server tidak mendukung IPv6). Outer hop hanya merutekan endpoint hop berikutnya (`/32` IPv4 atau `/128` IPv6) dan tanpa DNS.
-7. **Diversity:** client menolak hop dengan ASN duplikat (non-nol), operator duplikat, atau subnet endpoint IPv4 `/24` yang sama.
-8. **Rekey wajib:** node default `--max-psk-age 300` menolak voucher jika PSK belum di-rekey melewati batas. Library menyediakan `Session::hops_needing_rekey(max_age)` + `rekey_hop(i)`; integrasi long-running wajib menjalankan loop rekey (mis. tiap 120–240 detik) dan fail-closed.
+1. Client generates a fresh ephemeral `sessionSigner` (secp256k1) in memory.
+2. **If `--payer-private-key` / `DVPN_PAYER_KEY` is set:**
+   - Preflight `GET /v1/info` for each node to collect `operator` addresses (`providers`) and build `quoteHash`.
+   - `session_id` becomes the `circuitHash` passed to escrow.
+   - USDC rail: send `approve(EscrowVault, total)` then `EscrowVault.lockEscrow(...)`; native DVPN rail: send `lockEscrow(...)` with `value = total`.
+   - Wait for receipt and print `Escrow locked: escrowId=... tx=...`.
+3. Per hop: `GET /v1/info` → ASN/operator/subnet diversity check → generate WireGuard X25519 keys → `POST /v1/session/connect` with `ClientHello` (X25519 + ML-KEM-768) + control signature `connect` (Keccak domain `avax-l1-dvpn:ctrl:v1`).
+4. Node replies with `ServerHello`: ML-KEM-768 ciphertext, ML-DSA-65 public key, transcript signature. Client verifies `pq_identity_hash` (if expected), ML-DSA-65 signature, then derives the 256-bit WireGuard PSK via HKDF-SHA-256.
+5. Client prints each hop's `wg-quick` profile; with `--out-dir`, writes `dvpn-hop-1.conf`, `dvpn-hop-2.conf`, ... with mode `0600`.
+6. **Leak protection:** inner hop always uses `AllowedIPs = 0.0.0.0/0, ::/0` so IPv6 cannot leak around an IPv4-only tunnel (IPv6 packets are blackholed if the server does not support IPv6). Outer hops only route the next hop endpoint (`/32` IPv4 or `/128` IPv6) and install no DNS.
+7. **Diversity:** client rejects duplicate non-zero ASN, duplicate operator, or duplicate IPv4 `/24` endpoint subnet.
+8. **Required rekey:** node defaults to `--max-psk-age 300` and rejects vouchers if the PSK has not been rekeyed within the limit. Library provides `Session::hops_needing_rekey(max_age)` + `rekey_hop(i)`; long-running integrations must run a rekey loop (e.g. every 120–240s) and fail closed.
 
-Contoh dengan lock escrow (USDC):
+Example with escrow locking (USDC):
 
 ```bash
-export DVPN_PAYER_KEY=0x...   # wallet yang punya saldo USDC/DVPN di L1 (jangan commit!)
+export DVPN_PAYER_KEY=0x...   # wallet with USDC/DVPN on L1 (never commit!)
 dvpn-client connect \
   --nodes http://127.0.0.1:8443 \
   --chain-id 42661 \
@@ -150,67 +167,30 @@ dvpn-client connect \
   --out-dir ./wg-profiles
 ```
 
-Untuk rail native: `--currency dvpn --hop-cap 10000000000000000` (value transaksi = jumlah cap semua hop). Jika payer belum punya saldo token, transaksi gagal saat `eth_estimateGas` (mis. `SafeTransfer__ERC20FromFailed` untuk USDC); fund wallet terlebih dahulu.
+For the native rail: `--currency dvpn --hop-cap 10000000000000000` (tx value = sum of all hop caps). If the payer lacks tokens, the transaction fails at `eth_estimateGas` (e.g. `SafeTransfer__ERC20FromFailed` for USDC); fund the wallet first.
 
-Contoh output:
+### Bringing up the tunnel from output
 
-```text
-Connected 2-hop circuit!
-  SessionID      : 0x...
-  EphemeralSigner: 0x... (CLASSICAL (EOA/ECDSA — quantum-vulnerable))
-  Currency       : USDC (0x5fbdb2315678afecb367f032d93f642f64180aa3)
-  PQ Suite       : X25519+ML-KEM-768/ML-DSA-65/HKDF-SHA256 (downgrade protection=true)
-
-=== Hop 1 (ENTRY · SG · ASN 13335) ===
-# Avalanche L1 dVPN WireGuard Profile (ENTRY hop, Hybrid ML-KEM-768 PSK)
-[Interface]
-PrivateKey = ...
-Address = 10.66.0.2/32
-MTU = 1420
-
-[Peer]
-PublicKey = ...
-PresharedKey = ...
-Endpoint = ...
-AllowedIPs = 198.51.100.20/32
-PersistentKeepalive = 25
-
-=== Hop 2 (EXIT · JP · ASN 2516) ===
-...
-AllowedIPs = 0.0.0.0/0
-...
-```
-
-Aturan profil:
-- **Outer hop** (non-terakhir): `AllowedIPs` hanya IP endpoint hop berikutnya (`/32`), tanpa `DNS`.
-- **Innermost (EXIT)**: `AllowedIPs = 0.0.0.0/0` (atau `0.0.0.0/0, ::/0` untuk IPv6), memakai `DNS` node.
-- **MTU**: `1420` (hop 1), `1340` (hop 2), `1260` (hop 3).
-
-### Mengaktifkan tunnel dari output
-
-Gunakan `--out-dir ./wg-profiles` agar CLI menulis file `dvpn-hop-N.conf` (mode `0600`), atau simpan manual tiap blok. Lalu (butuh root):
+Use `--out-dir ./wg-profiles` to write `dvpn-hop-N.conf` (mode `0600`), or paste blocks manually. Then (root required):
 
 ```bash
-sudo mkdir -p /etc/wireguard
-# misal 2-hop:
 sudo install -m 600 wg-profiles/dvpn-hop-1.conf /etc/wireguard/dvpn-entry.conf
 sudo install -m 600 wg-profiles/dvpn-hop-2.conf /etc/wireguard/dvpn-exit.conf
-sudo chmod 600 /etc/wireguard/dvpn-*.conf
 sudo wg-quick up dvpn-entry
 sudo wg-quick up dvpn-exit
-# matikan urutan terbalik
+# tear down in reverse order
 sudo wg-quick down dvpn-exit
 sudo wg-quick down dvpn-entry
 ```
 
-Catatan:
-- Gunakan nama interface unik (bukan `wg0` bila bentrok); `wg-quick` memakai nama file sebagai nama interface.
-- Untuk 2/3-hop, pastikan route outer hop hanya ke endpoint hop berikutnya; jangan pasang DNS/route default di outer hop.
-- **Node mode kernel:** `dvpn-node --mock-wg=false` membuat/mengatur `wg0` dari kunci persisten (`--keys-dir`) sehingga handshake WireGuard nyata memakai kunci yang sama dengan `wg_public_key` di `/v1/info`. Tunnel 1-hop sudah diverifikasi lokal (ping gateway `10.66.0.1` lewat kernel WireGuard + hybrid PQ PSK). Lihat [RUN-NODE.md](RUN-NODE.md).
+Notes:
+- Use unique interface names (do not collide with `wg0`); `wg-quick` uses the file name as interface name.
+- For 2/3-hop, the outer hop only routes the next hop endpoint; never install DNS/default route on outer hops.
+- **Kernel mode node:** `dvpn-node --mock-wg=false` creates/configures `wg0` from persistent keys (`--keys-dir`) so the real WireGuard handshake uses the same key advertised at `/v1/info`. 1-hop tunnel verified locally (ping gateway `10.66.0.1` through kernel WireGuard + hybrid PQ PSK). See [RUN-NODE.md](RUN-NODE.md).
 
 ---
 
-## 6. `gen-signer` — Ephemeral Session Signer
+## 7. `gen-signer` — Ephemeral Session Signer
 
 ```bash
 dvpn-client gen-signer
@@ -223,39 +203,90 @@ Ephemeral sessionSigner address: 0x...
 Private key (keep secret, RAM-only in prod): 0x...
 ```
 
-- Gunakan alamat ini sebagai `sessionSigner` saat `EscrowVault.lockEscrow(...)`.
-- Simpan private key hanya di RAM; jangan commit ke repo/log. Di produksi, wallet utama (EOA/Safe/Quill) hanya dipakai untuk mendanai escrow; voucher ditandatangani signer ephemeral.
+- Use this address as `sessionSigner` when calling `EscrowVault.lockEscrow(...)`.
+- Keep the private key in RAM only; never commit or log it. In production, the primary wallet (EOA/Safe/Quill) only funds escrow; vouchers are signed by the ephemeral signer.
 
 ---
 
-## 7. Alur Pembayaran End-to-End (kontrak)
+## 8. `settle` — Submit & Finalize Batches On-Chain (operator)
 
-CLI saat ini berfokus pada handshake/PQ dan profil WireGuard. Untuk settlement penuh, kontrak menyediakan alur berikut (bisa dilakukan manual via `cast` atau lewat library Rust):
+```bash
+# Fetch the node queue and submit to Settlement.submitBatch
+export DVPN_PROVIDER_KEY=0x...        # operator/provider private key (never commit!)
+dvpn-client settle \
+  --batches-url http://127.0.0.1:8443/v1/batches \
+  --batches-token "$DVPN_BATCHES_TOKEN" \
+  --rpc http://127.0.0.1:8545 \
+  --settlement 0xa513E6E4b8f2a923D98304ec87F64353C4D5C853 \
+  --jitter-ms 200
 
-1. **Pilih provider** dari `ProviderRegistry` (`isEligibleProvider`, `getProvider`).
-2. **Lock escrow** di `EscrowVault`:
+# After DISPUTE_WINDOW, finalize the batch (permissionless):
+dvpn-client settle --rpc http://127.0.0.1:8545 \
+  --settlement 0xa513E6E4b8f2a923D98304ec87F64353C4D5C853 \
+  --provider-private-key "$DVPN_PROVIDER_KEY" \
+  --finalize-batch 0x<batchId>
+```
+
+- `settle` reads `/v1/batches` (Bearer token), splits claims into `MAX_BATCH=64` chunks, only submits chunks whose `provider` matches the key, extracts `batchId` from the `BatchSubmitted` event, and prints `batchId` + tx hash. `--jitter-ms N` delays randomly 0..N ms per batch to reduce on-chain timing correlation.
+- After `finalizeBatch`, rewards accrue to `RewardsDistributor.claimable` (90% provider, 3% validator, 2% security, ~5% treasury) and can be claimed via `claimRewards(token)` (library: `RpcClient::claim_rewards`).
+- The daemon does not run `settle` automatically; schedule it with cron/systemd timer. The node queue is not cleared automatically after submission.
+
+---
+
+## 9. `cover` — Cover Traffic (opt-in privacy mode)
+
+```bash
+# after the tunnel is up (node with --chaff-port 19009):
+dvpn-client cover --target 10.66.0.1:19009 --pps 20 --size 1100 --duration-secs 0
+```
+
+Sends fixed-size UDP packets at a fixed rate through the tunnel to the node chaff sink (which discards them without response). Note: chaff is included in WireGuard byte metering and still needs vouchers; this mode adds cover traffic, not a guarantee of full constant-rate shaping against a global observer.
+
+---
+
+## 10. `report` & `reputation` — On-Chain Reputation (Quorum Attestors)
+
+```bash
+# Attestor authorized by the ProviderReputation owner probes node(s) and submits a report:
+export DVPN_ATTESTOR_KEY=0x...
+dvpn-client report --nodes http://node:8443 --rpc http://127.0.0.1:8545 \
+  --reputation 0x... --epoch 1 --rounds 3
+
+# Query aggregate reputation:
+dvpn-client reputation --rpc http://127.0.0.1:8545 \
+  --reputation 0x... --provider 0x<operator>
+```
+
+`ProviderReputation` aggregates reports per `(provider, epoch)`; once quorum is reached, `scoreBps` (0..10000) is computed as `70% × successBps + latency bonus` (≤20 ms 3000, ≤50 ms 2000, ≤100 ms 1000). Epochs must increase; duplicate/stale reports are rejected. This is a quorum-attestor MVP (not full VRF).
+
+---
+
+## 11. Payment Flow End-to-End (contracts)
+
+1. **Select providers** from `ProviderRegistry` (`isEligibleProvider`, `getProvider`).
+2. **Lock escrow** in `EscrowVault`:
    ```solidity
    lockEscrow(
-     bytes32 circuitHash,        // = session_id yang dipakai handshake
+     bytes32 circuitHash,        // = session_id used in the handshake
      bytes32 quoteHash,
-     address token,              // address(0) = DVPN native, atau alamat USDC
-     address sessionSigner,      // alamat dari `dvpn-client gen-signer`
-     address[] providers,        // urut hop: Entry [, Middle] , Exit
-     uint256[] hopMaxAmounts,    // plafon per hop (total = jumlah cap)
-     uint64 durationSec          // 5 menit .. 30 hari
+     address token,              // address(0) = native DVPN, or USDC address
+     address sessionSigner,      // address from `dvpn-client gen-signer`
+     address[] providers,        // hop order: Entry [, Middle], Exit
+     uint256[] hopMaxAmounts,    // per-hop caps (total = sum of caps)
+     uint64 durationSec          // 5 minutes .. 30 days
    ) payable returns (uint256 escrowId)
    ```
-   - Native DVPN: kirim `msg.value = sum(hopMaxAmounts)`.
-   - ERC-20 USDC: `approve(EscrowVault, total)` lalu panggil tanpa `msg.value`.
-   - `circuitHash` unik; `hopMaxAmounts[i] > 0`; panjang array = jumlah provider (1..3).
-3. **Handshake & pemakaian:** voucher kumulatif per `(session_id, provider)` ditandatangani `sessionSigner` secara EIP-712 (`VoucherClaim`: `sessionId, provider, token, nonce, bytesUsed, cumulativeAmount, expiry, pricingVersion=1, signature`), nonce monoton naik, `expiry` ≥ waktu sekarang, `cumulativeAmount ≤ hopMaxAmounts[i]` dan ≥ harga minimum (`bytesUsed × pricePerGb / 2^30`).
-4. **Provider submit batch:** `Settlement.submitBatch(claims[], receiptsRoot)` (maks 64 klaim; hanya provider terdaftar; atomik, idempoten per sesi/provider).
-5. **Dispute window:** payer atau owner dapat memanggil `disputeBatch(batchId, disputeRef)` selama `DISPUTE_WINDOW`; dispute menahan pembayaran sampai diputuskan owner (`resolveDispute`).
-6. **Finalisasi:** setelah `DISPUTE_WINDOW`, siapa pun dapat memanggil `finalizeBatch(batchId)`; dana pindah ke `RewardsDistributor` (90% provider, 3% validator pool, 2% security pool, ~5% treasury). Provider menarik dengan `RewardsDistributor.claimRewards(token)`.
-7. **Refund sisa:** setelah `expiresAt`, siapa pun dapat memanggil `EscrowVault.refund(escrowId)` — **tidak bisa di-pause**; sisa dana kembali ke `payer`.
-8. **Unstake/provider exit:** `requestUnstake` → tunggu `UNBOND_DELAY` 7 hari → `withdrawUnstaked`.
+   - Native DVPN: send `msg.value = sum(hopMaxAmounts)`.
+   - ERC-20 USDC: `approve(EscrowVault, total)` then call without `msg.value`.
+   - `circuitHash` must be unique; `hopMaxAmounts[i] > 0`; array length = provider count (1..3).
+3. **Handshake & usage:** cumulative vouchers per `(session_id, provider)` are signed by `sessionSigner` using EIP-712 (`VoucherClaim`: `sessionId, provider, token, nonce, bytesUsed, cumulativeAmount, expiry, pricingVersion=1, signature`), with strictly increasing nonce, `expiry` ≥ now, `cumulativeAmount ≤ hopMaxAmounts[i]` and ≥ minimum price (`bytesUsed × pricePerGb / 2^30`).
+4. **Provider submits batch:** `Settlement.submitBatch(claims[], receiptsRoot)` (max 64 claims; registered providers only; atomic, idempotent per session/provider).
+5. **Dispute window:** payer or owner can call `disputeBatch(batchId, disputeRef)` during `DISPUTE_WINDOW`; disputes hold payouts until the owner resolves (`resolveDispute`).
+6. **Finalize:** after `DISPUTE_WINDOW`, anyone can call `finalizeBatch(batchId)`; funds move to `RewardsDistributor` (90% provider, 3% validator pool, 2% security pool, ~5% treasury). Providers pull with `RewardsDistributor.claimRewards(token)`.
+7. **Refund remainder:** after `expiresAt`, anyone can call `EscrowVault.refund(escrowId)` — **cannot be paused**; unused funds return to the payer.
+8. **Unstake/provider exit:** `requestUnstake` → wait `UNBOND_DELAY` 7 days → `withdrawUnstaked`.
 
-### Pakai sebagai library Rust
+### Using as a Rust library
 
 ```rust
 use dvpn_client::{HopTarget, connect_circuit};
@@ -266,7 +297,7 @@ let session_id = keccak256(&[b"my-circuit"]);
 let targets = vec![
     HopTarget {
         control_url: "http://entry:8443".into(),
-        expected_identity_hash: Some(entry_pq_hash), // dari ProviderRegistry
+        expected_identity_hash: Some(entry_pq_hash), // from ProviderRegistry
         hop_max_amount: 200_000u32.into(),
     },
     HopTarget {
@@ -276,108 +307,49 @@ let targets = vec![
     },
 ];
 let mut sess = connect_circuit(42661, settlement_addr, session_id, token_addr, &signer, targets, true).await?;
-// lalu: sess.rekey_hop(i), sess.send_signed_usage(i, bytes, &amount, expiry), sess.disconnect_hop(i, ...)
+// then: sess.rekey_hop(i), sess.send_signed_usage(i, bytes, &amount, expiry), sess.disconnect_hop(i, ...)
+// periodic rekey: sess.hops_needing_rekey(max_age)
 ```
 
-Crate: `dvpn-client`, `dvpn-node`, `dvpn-pqc`, `dvpn-voucher`, `dvpn-wireguard`, `dvpn-chain`, `dvpn-firewall` (lihat `vpn-rs/README.md`). Semua signature/EIP-712 kompatibel byte-for-byte dengan `contracts/src/payments/Vouchers.sol`.
+Crates: `dvpn-client`, `dvpn-node`, `dvpn-pqc`, `dvpn-voucher`, `dvpn-wireguard`, `dvpn-chain`, `dvpn-firewall` (see `vpn-rs/README.md`). All signatures/EIP-712 are byte-for-byte compatible with `contracts/src/payments/Vouchers.sol`.
 
 ---
-
-## 8. `settle` — Submit & Finalize Batch On-Chain (operator)
-
-```bash
-# Ambil antrean dari node, submit ke Settlement.submitBatch
-export DVPN_PROVIDER_KEY=0x...        # private key operator/provider (jangan commit!)
-dvpn-client settle \
-  --batches-url http://127.0.0.1:8443/v1/batches \
-  --batches-token "$DVPN_BATCHES_TOKEN" \
-  --rpc http://127.0.0.1:8545 \
-  --settlement 0xa513E6E4b8f2a923D98304ec87F64353C4D5C853 \
-  --jitter-ms 200
-
-# Setelah DISPUTE_WINDOW lewat, finalize batch (bisa siapa saja):
-dvpn-client settle --rpc http://127.0.0.1:8545 \
-  --settlement 0xa513E6E4b8f2a923D98304ec87F64353C4D5C853 \
-  --provider-private-key "$DVPN_PROVIDER_KEY" \
-  --finalize-batch 0x<batchId>
-```
-
-- `settle` membaca `/v1/batches` (Bearer token), memecah klaim per chunk `MAX_BATCH=64`, hanya mengirim chunk yang `provider`-nya sama dengan alamat key, menghitung `batchId` dari event `BatchSubmitted`, dan mencetak `batchId` + tx hash. `--jitter-ms N` menunda acak 0..N ms per batch untuk mengurangi korelasi timing on-chain.
-- Setelah `finalizeBatch`, reward masuk ke `RewardsDistributor.claimable` (90% provider, 3% validator, 2% security, ~5% treasury) dan bisa ditarik dengan `claimRewards(token)` (lihat library `RpcClient::claim_rewards`).
-- Daemon belum menjalankan `settle` otomatis; jalankan via cron/systemd timer atau operator script.
-
-## 9. `policy` — Verifikasi Attestation Exit Policy (Merkle Allowlist)
-
-```bash
-dvpn-client policy --nodes http://node:8443 --domains example.com,docs.example.com
-```
-
-Jika node dijalankan dengan `--policy-domains-file domains.txt`, node menandatangani Merkle root daftar domain yang diizinkan dengan kunci ML-DSA-65-nya dan mengiklankannya di `/v1/info.policy`. Client memverifikasi:
-1. `SHA-256(node_mldsa65_pub) == pq_identity_hash`
-2. Signature ML-DSA-65 atas `avax-l1-dvpn:policy:v1:<merkle_root>`
-3. Untuk tiap `--domains`, ambil proof dari `GET /v1/policy/proof?domain=...` dan verifikasi terhadap root.
-
-Ini MVP attestation ala VPN0 (signed policy + Merkle membership), **bukan ZK proof**; enforcement tetap di firewall CIDR/SMTP/isolasi node (lihat `--egress-allow-cidr`).
-
-## 10. `cover` — Cover Traffic (opt-in privacy mode)
-
-```bash
-# setelah tunnel aktif (node dengan --chaff-port 9):
-dvpn-client cover --target 10.66.0.1:9 --pps 20 --size 1100 --duration-secs 0
-```
-
-Mengirim paket UDP berukuran tetap dengan laju tetap melalui tunnel ke chaff sink node (dibuang tanpa respons). Catatan: chaff dihitung dalam metering byte WireGuard dan tetap perlu voucher; mode ini menambah trafik sampul, bukan menjamin constant-rate penuh terhadap pengamat global.
-
-## 11. `report` & `reputation` — Reputasi On-Chain (quorum attestor)
-
-```bash
-# Attestor (diizinkan owner ProviderReputation) mengukur node lalu submit laporan:
-export DVPN_ATTESTOR_KEY=0x...
-dvpn-client report --nodes http://node:8443 --rpc http://127.0.0.1:8545 \
-  --reputation 0x... --epoch 1 --rounds 3
-
-# Query reputasi agregat:
-dvpn-client reputation --rpc http://127.0.0.1:8545 \
-  --reputation 0x... --provider 0x<operator>
-```
-
-Kontrak `ProviderReputation` mengumpulkan laporan per `(provider, epoch)`; setelah quorum tercapai dihitung `scoreBps` (0..10000) = `70% × successBps + bonus latensi` (≤20 ms 3000, ≤50 ms 2000, ≤100 ms 1000). Epoch harus naik; laporan duplikat/stale ditolak. Ini quorum-attestor MVP (bukan VRF penuh).
 
 ## 12. Troubleshooting
 
-| Error | Arti / solusi |
+| Error | Meaning / fix |
 |---|---|
-| `client: hop count must be 1, 2, or 3` | Jumlah `--nodes` kosong atau >3 |
-| `diversity check failed: hop ... shares ASN ...` | Dua hop berada di ASN sama; pilih node beda ASN |
-| `hop N info: ...` | Node tidak reachable / URL salah / bukan control plane |
-| `hop N connect: HTTP 401: connect auth failed...` | Chain ID/alamat Settlement di client beda dengan node, atau jam tidak sinkron |
-| `hop N connect: HTTP 400: hybrid PQ handshake failed...` | `suite` tidak didukung atau kunci ML-KEM-768 tidak valid |
-| `pqc: classical-only fallback rejected under PQ_REQUIRED policy` | Server mengirim `ServerHello` tanpa ML-KEM-768; jangan turunkan `--pq-required` di produksi |
-| `pqc: invalid ML-DSA-65 node signature` | Transcript/server hello dimodifikasi atau `pq_identity_hash` tidak cocok dengan registry |
-| `HTTP 409: session already active` | `session_id` sudah aktif di node; pakai circuit baru |
-| `HTTP 400: invalid uint256 cumulative_amount` | Nominal voucher di luar `[0, 2^256-1]` |
-| `HTTP 401: voucher expired/under-reports bytes/below priced minimum/signer mismatch` | Nonce/expiry/bytes/nominal/signer tidak sesuai; periksa harga node & jam |
-| `lockEscrow failed: ... SafeTransfer__ERC20FromFailed` | Saldo USDC payer kurang di L1 (approve sudah otomatis) | Isi USDC payer atau pakai rail `dvpn` |
-| `lockEscrow failed: ... insufficient funds` | Saldo native payer kurang untuk value escrow + gas | Isi DVPN/ETH native di L1 |
-| `--escrow-vault is required` | Set `--payer-private-key` tanpa alamat escrow | Tambahkan `--escrow-vault <EscrowVault>` |
-| Profil WireGuard tidak connect | Pakai node `--mock-wg=true` atau `wg0` belum terkonfigurasi | Jalankan node `--mock-wg=false` (root) agar `wg0` dibuat dengan kunci persisten; cek `wg show wg0` |
-| `HTTP 429` | Rate limit node per-IP atau terlalu banyak handshake | Ulangi setelah jeda; turunkan frekuensi request |
-| `HTTP 401 ... rekey required` | PSK sesi lebih tua dari `--max-psk-age` | Jalankan `rekey_hop` sebelum batas waktu (`hops_needing_rekey`) |
-| `settle` gagal HTTP 401/403 | Token batches hilang/salah | Pakai `DVPN_BATCHES_TOKEN` dari `/etc/dvpn-node/node.env` |
-| `settle` membuang chunk karena provider mismatch | Key yang dipakai bukan operator node tersebut | Gunakan private key alamat `--operator` node |
-| `probe` error signature/nonce | Node di-tamper atau respons rusak | Jangan percaya node; periksa ulang |
-| `diversity check failed: ... reuses operator / shares endpoint subnet` | Dua hop memakai operator atau subnet IP yang sama | Pilih node dengan operator/ASN/subnet berbeda |
-| `wallet-tier` error RPC | RPC URL/L1 salah atau node belum jalan; `cast chain-id --rpc-url ...` harus `42661` |
+| `client: hop count must be 1, 2, or 3` | `--nodes` empty or >3 entries |
+| `diversity check failed: hop ... shares ASN ...` | Two hops are in the same ASN; pick different ASNs |
+| `diversity check failed: ... reuses operator / shares endpoint subnet` | Two hops use the same operator or IPv4 /24 subnet; pick distinct nodes |
+| `hop N info: ...` | Node unreachable / wrong URL / not a control plane |
+| `hop N connect: HTTP 401: connect auth failed...` | Chain ID/Settlement mismatch between client and node, or clock skew |
+| `hop N connect: HTTP 400: hybrid PQ handshake failed...` | Unsupported `suite` or invalid ML-KEM-768 key |
+| `pqc: classical-only fallback rejected under PQ_REQUIRED policy` | Server sent `ServerHello` without ML-KEM-768; do not lower `--pq-required` in production |
+| `pqc: invalid ML-DSA-65 node signature` | Tampered ServerHello or `pq_identity_hash` mismatch with registry |
+| `HTTP 409: session already active` | `session_id` already active on node; use a fresh circuit |
+| `HTTP 400: invalid uint256 cumulative_amount` | Voucher amount outside `[0, 2^256-1]` |
+| `HTTP 401: voucher expired/under-reports bytes/below priced minimum/signer mismatch` | Nonce/expiry/bytes/amount/signer mismatch; check node pricing and clock |
+| `HTTP 429` | Node per-IP rate limit or too many concurrent handshakes | Retry after backoff; reduce request frequency |
+| `HTTP 401 ... rekey required` | Session PSK older than `--max-psk-age` | Call `rekey_hop` before limit (`hops_needing_rekey`) |
+| `lockEscrow failed: ... SafeTransfer__ERC20FromFailed` | Payer lacks USDC on L1 (approve already sent automatically) | Fund payer USDC or use the `dvpn` rail |
+| `lockEscrow failed: ... insufficient funds` | Payer lacks native tokens for escrow value + gas | Fund payer DVPN/ETH on L1 |
+| `--escrow-vault is required` | `--payer-private-key` set without escrow address | Add `--escrow-vault <EscrowVault>` |
+| `settle` fails HTTP 401/403 | Missing/wrong batches token | Use `DVPN_BATCHES_TOKEN` from `/etc/dvpn-node/node.env` |
+| `settle` skips chunk (provider mismatch) | Key does not match node operator | Use the private key for the node's `--operator` address |
+| `probe` signature/nonce error | Node tampered or corrupted response | Do not trust the node; investigate |
+| WireGuard profile fails to connect | Node uses `--mock-wg=true` or `wg0` not configured | Run node with `--mock-wg=false` (root) so `wg0` is created with persistent keys; check `wg show wg0` |
+| `wallet-tier` RPC error | Wrong RPC/L1 or node down | `cast chain-id --rpc-url ...` must return `42661` |
 
 ---
 
-## 13. Batasan CLI Saat Ini
+## 13. CLI Limitations
 
-1. **Auto lock escrow sudah ada**, tetapi node belum memverifikasi escrow on-chain sebelum melayani sesi; escrow tetap terkunci on-chain dan bisa di-refund setelah `expiresAt` (permissionless, non-pausable) bila sesi gagal.
-   - CLI `connect` bersifat one-shot; untuk sesi panjang gunakan library dan loop `rekey_hop` (node menolak voucher saat PSK melewati `--max-psk-age`, default 300 detik).
-2. `connect` hanya mencetak/menulis profil WireGuard; belum menerapkan `wg-quick up` dan belum menjalankan loop voucher/settlement otomatis (pakai library Rust + `dvpn-client settle` + `dvpn-client cover`).
-3. Belum ada dukungan wallet on-chain langsung (EOA/Safe/Quill) selain private key EOA legacy tx; `gen-signer` hanya membuat kunci ephemeral. Verifikasi on-chain memakai `cast`/library.
-4. `--pq-required=true` adalah default; jangan dimatikan untuk penggunaan nyata. Perlindungan post-quantum **on-chain** (Quill ML-DSA precompile) tetap `UPSTREAM DEPENDENCY`.
-5. `--lock-duration` harus di rentang 300..2,592,000 detik; kontrak menolak di luar itu. Jangan gunakan private key payer utama di VPS; gunakan wallet terpisah/env.
-6. Belum ada package desktop/mobile; shared core Rust (`dvpn-pqc`, `dvpn-voucher`, dll.) siap dipakai via FFI di fase berikutnya.
-7. Sudah ada MVP cover traffic (`cover`), signed policy Merkle (`policy`), reputasi quorum-attestor on-chain (`report`/`reputation`), model formal TLA+/TLC (`formal/`), dan installer validator (`setup.sh validator`). Yang masih riset penuh: constant-rate shaping penuh, ZK TLS attestation, VRF tanpa quorum, ProVerif/Tamarin, dan jaringan validator mainnet nyata (lihat `docs/RESEARCH-ARXIV.md`).
+1. **Escrow auto-lock exists**, but the node does not verify on-chain escrow before serving sessions; escrow stays locked on-chain and can be refunded after `expiresAt` (permissionless, non-pausable) if the session fails.
+   - `connect` is one-shot; for long-running sessions use the library and a `rekey_hop` loop (node rejects vouchers when PSK exceeds `--max-psk-age`, default 300 seconds).
+2. `connect` only prints/writes WireGuard profiles; it does not apply `wg-quick up` or run the voucher/settlement loop automatically (use the Rust library + `dvpn-client settle` + `dvpn-client cover`).
+3. No direct wallet abstraction (EOA/Safe/Quill) beyond legacy EOA transactions; `gen-signer` only creates an ephemeral key. On-chain verification uses `cast`/library.
+4. `--pq-required=true` is the default; never disable it for real use. On-chain post-quantum protection (Quill ML-DSA precompile) remains an `UPSTREAM DEPENDENCY`.
+5. `--lock-duration` must be within 300..2,592,000 seconds; the contract rejects otherwise. Never use a primary payer private key on a VPS; use a dedicated wallet/env.
+6. MVP features implemented: cover traffic (`cover`), signed Merkle policy (`policy`), quorum-attestor on-chain reputation (`report`/`reputation`), TLA+/TLC formal model (`formal/`), and validator installer (`setup.sh validator`). Still research-only: full constant-rate shaping, ZK TLS attestation, VRF without quorum, ProVerif/Tamarin, real mainnet validator network (see `docs/RESEARCH-ARXIV.md`).
+7. No desktop/mobile package yet; the shared Rust core (`dvpn-pqc`, `dvpn-voucher`, etc.) is ready for FFI in a future phase.

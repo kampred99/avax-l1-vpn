@@ -9,7 +9,7 @@
 set -euo pipefail
 
 REPO="kampred99/avax-l1-vpn"
-DEFAULT_VERSION="v0.5.0"
+DEFAULT_VERSION="v0.6.0"
 NODE_KEYS_DIR="/var/lib/dvpn-node"
 NODE_ENV_DIR="/etc/dvpn-node"
 NODE_ENV_FILE="${NODE_ENV_DIR}/node.env"
@@ -325,6 +325,11 @@ setup_node() {
     *) die "Invalid --role: $ROLE (ENTRY|MIDDLE|EXIT|ALL)" ;;
   esac
 
+  if [[ -n "$POLICY_DOMAINS_FILE" ]]; then
+    [[ -f "$POLICY_DOMAINS_FILE" ]] || die "policy domains file not found: $POLICY_DOMAINS_FILE"
+    POLICY_DOMAINS_FILE="$(readlink -f "$POLICY_DOMAINS_FILE")"
+  fi
+
   # 2) Secrets env file (batches token)
   run install -d -m 0700 "$NODE_ENV_DIR"
   if [[ "$DRY_RUN" != "1" ]]; then
@@ -541,10 +546,11 @@ setup_validator() {
   else
     log "Downloading avalanche-cli ${tag} (${arch_cli})"
     curl -fsSL -o "${tmp}/${asset}" "https://github.com/ava-labs/avalanche-cli/releases/download/${tag}/${asset}"
-    curl -fsSL -o "${tmp}/checksums.txt" "https://github.com/ava-labs/avalanche-cli/releases/download/${tag}/avalanche-cli_${ver}_checksums.txt" || true
-    if [[ -s "${tmp}/checksums.txt" ]]; then
-      (cd "$tmp" && grep " ${asset}\|  ${asset}\|\*${asset}" checksums.txt | sha256sum -c -) || true
-    fi
+    curl -fsSL -o "${tmp}/checksums.txt" "https://github.com/ava-labs/avalanche-cli/releases/download/${tag}/avalanche-cli_${ver}_checksums.txt"
+    local checksum_line
+    checksum_line="$(grep -E "  ${asset}$|\*${asset}$" "${tmp}/checksums.txt" | head -1 || true)"
+    [[ -n "$checksum_line" ]] || die "checksum entry for ${asset} not found"
+    (cd "$tmp" && printf '%s\n' "$checksum_line" | sha256sum -c -) || die "checksum mismatch for ${asset}"
     tar -xzf "${tmp}/${asset}" -C "$tmp"
     local bin
     bin="$(find "$tmp" -type f -name avalanche | head -1)"
