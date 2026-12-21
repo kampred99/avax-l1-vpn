@@ -51,7 +51,10 @@ Push a `v*` tag (or run the **Release** workflow manually) to build and publish:
 - `SHA256SUMS.txt` and per-archive `.sha256` files
 - CI (`ci.yml`) runs Rust fmt/clippy/tests/build and Foundry tests; failed formatting/lint runs trigger the `auto-fix` job, which commits fixes back with the ephemeral `GITHUB_TOKEN` (no token stored in the repo).
 
-### 4. Architecture & L1 Configuration
+### 4. Documentation
 - Architecture Blueprint: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- **Run a node (operator VPS):** [docs/RUN-NODE.md](docs/RUN-NODE.md)
+- **Join as an L1 validator:** [docs/JOIN-VALIDATOR.md](docs/JOIN-VALIDATOR.md)
+- **Clients (CLI, 1/2/3-hop, vouchers, escrow):** [docs/CLIENTS.md](docs/CLIENTS.md)
 - Subnet-EVM Genesis & ICTT Guide: [chain/README.md](chain/README.md)
 - systemd unit for a VPS node: [systemd/dvpn-node.service](systemd/dvpn-node.service)
