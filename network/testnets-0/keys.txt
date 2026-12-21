@@ -1,0 +1,28 @@
+# testnets-0 node operator test wallets (SECRETS — never commit with production keys)
+#
+# These are the four testnet-0 node operator test wallets generated fresh for this
+# testnet (cast wallet new), used to smoke-test 4 dvpn-node instances. They are
+# passed as --operator values / settle keys when running run-4nodes.sh.
+#
+# WARNING: TEST KEYS ONLY — do NOT use on mainnet and do NOT fund real assets to
+# these addresses. Treat this file as a secret: the repo .gitignore already
+# excludes *cred*.txt style patterns, and this file must NEVER be committed with
+# production keys.
+#
+# File permissions are 600 (owner read/write only).
+
+# node-1
+address=0xd51ddC2791199256A61245C033C4E19697C8c6a4
+private_key=0xa6501da9302454a6b15536c6bc98cbdeff8be63f91e89b7ed0f4ed5b9ffe27de
+
+# node-2
+address=0xf9f36d964edB88E5535e4E7C100eB2b6e4F2A244
+private_key=0xffc3438b7aff9a1183027cc4d7ee06302a9a5e80bbf30b32d35332e2221221c5
+
+# node-3
+address=0xd3fF61474490782089792f5D989dEED00696bA69
+private_key=0x0aab1518cb7956bc409f5641b05965724b5d43b3b687a229ecd56976eb55117c
+
+# node-4
+address=0x353a62b72f7c3fDffbee414047aEBCeCf431bb59
+private_key=0x3f249ee07f3f9fe427953ee9bece43b85a8499c9b9489d39dcaf53dc7ab432d3

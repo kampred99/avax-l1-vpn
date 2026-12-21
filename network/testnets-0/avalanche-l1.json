@@ -1,0 +1,40 @@
+{
+  "name": "avax-l1-dvpn-testnets-0",
+  "vm": "Subnet-EVM",
+  "chainId": 426610,
+  "tokenSymbol": "DVPN",
+  "tokenDecimals": 18,
+  "fixedSupplyPolicy": {
+    "maxSupply": "15000000000000000000000000",
+    "mintPrecompileEnabled": false,
+    "note": "Testnets-0 testnet distribution: 3,000,000 DVPN split across four community/ops addresses at 750,000 each, and 12,000,000 DVPN to the validator/node reward pool at 0x52a82f860b7E53e8e1e1F16efB998F09bb2618f5, locked/not unlocked at genesis, to be distributed as validator & node rewards."
+  },
+  "validatorManagement": {
+    "standard": "ACP-77 / ACP-99",
+    "initialMode": "PoA (ValidatorManager)",
+    "targetMode": "PoS (NativeTokenStakingManager)",
+    "warpMessagingEnabled": true
+  },
+  "interchainBridge": {
+    "protocol": "ICTT (Avalanche Interchain Token Transfer)",
+    "supportedSettlementTokens": [
+      {
+        "symbol": "DVPN",
+        "address": "0x0000000000000000000000000000000000000000",
+        "decimals": 18,
+        "type": "native"
+      },
+      {
+        "symbol": "USDC",
+        "address": "DEPLOY_VIA_ICTT_ERC20TokenRemote_OR_MockUSDC_LOCAL",
+        "decimals": 6,
+        "type": "erc20-ictt"
+      }
+    ]
+  },
+  "postQuantumAccounts": {
+    "architecture": "Avalanche Quill (ML-DSA FIPS 204 + ERC-1271)",
+    "status": "UPSTREAM_DEPENDENCY",
+    "adapter": "contracts/src/account/ERC1271Adapter.sol"
+  }
+}

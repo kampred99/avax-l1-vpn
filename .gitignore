@@ -22,3 +22,10 @@ Thumbs.db
 # TLC model-checker artifacts
 formal/states/
 formal/*_TTrace_*
+
+# Testnet scratch data (node key seeds, pids, logs) — never commit
+network/testnets-0/.data/
+
+# Redundant wallet backup containing private keys in plaintext
+network/testnets-0/.newwallets.json.bak
+

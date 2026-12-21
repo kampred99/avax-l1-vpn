@@ -137,6 +137,7 @@ while [[ $# -gt 0 ]]; do
     *) die "Unknown option: $1 (try --help)" ;;
   esac
 done
+ROLE="${ROLE^^}"
 
 prompt_default() {
   local __var="$1" __prompt="$2" __default="$3" __val=""
@@ -280,7 +281,7 @@ setup_node() {
       pub_ip="127.0.0.1"
       warn "Could not detect public IP; advertising ${pub_ip}:${WG_PORT}. Pass --wg-endpoint later if needed."
     fi
-    WG_ENDPOINT="${pub_ip}:${WG_PORT}"
+    if [[ "$pub_ip" == *:* ]]; then WG_ENDPOINT="[${pub_ip}]:${WG_PORT}"; else WG_ENDPOINT="${pub_ip}:${WG_PORT}"; fi
   fi
 
   if [[ -z "$BATCHES_TOKEN" && -f "$NODE_ENV_FILE" ]]; then
@@ -319,6 +320,8 @@ setup_node() {
     wg_pub_b64="$(printf '%s' "$identity_json" | jq -r '.wg_public_key')"
   fi
   wg_hex="0x$(printf '%s' "$wg_pub_b64" | base64 -d | od -An -tx1 | tr -d ' \n')"
+  [[ "$COUNTRY" =~ ^[A-Za-z]{2}$ ]] || die "Invalid --country: $COUNTRY (expected ISO-3166 alpha-2)"
+  COUNTRY="${COUNTRY^^}"
   country_hex="0x$(printf '%s' "$COUNTRY" | od -An -tx1 | tr -d ' \n' | cut -c1-4)"
   case "${ROLE^^}" in
     ENTRY) role_mask=1 ;; MIDDLE) role_mask=2 ;; EXIT) role_mask=4 ;; ALL) role_mask=7 ;;
@@ -333,11 +336,14 @@ setup_node() {
   # 2) Secrets env file (batches token)
   run install -d -m 0700 "$NODE_ENV_DIR"
   if [[ "$DRY_RUN" != "1" ]]; then
+    local old_umask
+    old_umask="$(umask)"
     umask 077
     cat > "$NODE_ENV_FILE" <<EOF
 DVPN_BATCHES_TOKEN=${BATCHES_TOKEN}
 EOF
     chmod 0600 "$NODE_ENV_FILE"
+    umask "$old_umask"
   fi
 
   # 3) Hardened nftables rules (RFC1918/CGNAT/control-plane/client-isolation)
@@ -348,9 +354,8 @@ EOF
     local nft_args=(--wg-iface "$WG_IFACE" --egress-iface "$EGRESS_IFACE" --wg-subnet "$WG_SUBNET")
     [[ -n "$EGRESS_ALLOW_CIDR" ]] && nft_args+=(--egress-allow-cidr "$EGRESS_ALLOW_CIDR")
     [[ -n "$EGRESS_BLOCK_CIDR" ]] && nft_args+=(--egress-block-cidr "$EGRESS_BLOCK_CIDR")
-    dvpn-node "${nft_args[@]}" --print-nftables > "$NFT_FILE"
+    { printf 'destroy table inet dvpn_egress\n'; dvpn-node "${nft_args[@]}" --print-nftables; } > "$NFT_FILE"
     nft -c -f "$NFT_FILE"
-    nft -f "$NFT_FILE"
   fi
   run tee "$EGRESS_UNIT_FILE" >/dev/null <<EOF
 [Unit]
@@ -440,6 +445,8 @@ EOF
     ok "Node is up: http://127.0.0.1:${port}/v1/info"
     printf '%s\n' "$info" | jq '{operator, role, country_code, asn, wg_public_key, wg_endpoint, pq_identity_hash}'
   else
+    warn "systemd not available in this environment; applying nftables ruleset directly"
+    nft -f "$NFT_FILE"
     warn "systemd not available in this environment; start dvpn-node manually. Unit written to ${UNIT_FILE}"
   fi
 
@@ -451,11 +458,11 @@ EOF
       log "Registering provider on-chain (stake + registerProvider + pricing)…"
       local op_quote
       op_quote="$(cast call "$STAKING_ADDR" "isStaked(address)(bool)" "$OPERATOR" --rpc-url "$RPC_URL" 2>/dev/null | tr -d '[:space:]' || true)"
-      if [[ "$op_quote" != "true" ]]; then
+      if [[ "$op_quote" != "true" && "$op_quote" != "[true]" ]]; then
         cast send "$STAKING_ADDR" "stake()" --value "$STAKE_AMOUNT" --private-key "$OPERATOR_KEY" --rpc-url "$RPC_URL" >/dev/null
       fi
       op_quote="$(cast call "$REGISTRY_ADDR" "isRegisteredProvider(address)(bool)" "$OPERATOR" --rpc-url "$RPC_URL" 2>/dev/null | tr -d '[:space:]' || true)"
-      if [[ "$op_quote" != "true" ]]; then
+      if [[ "$op_quote" != "true" && "$op_quote" != "[true]" ]]; then
         cast send "$REGISTRY_ADDR" "registerProvider(bytes32,bytes32,string,bytes2,uint32,uint8,uint32)" \
           "$wg_hex" "$pq_hash" "$WG_ENDPOINT" "$country_hex" "$ASN" "$role_mask" 100 \
           --private-key "$OPERATOR_KEY" --rpc-url "$RPC_URL" >/dev/null
@@ -502,10 +509,10 @@ EOF
 
 setup_client() {
   [[ "$DRY_RUN" == "1" || "$(id -u)" == "0" ]] || die "Run as root (sudo ./setup.sh client)"
-  install_packages curl ca-certificates wireguard-tools iproute2 tar coreutils
+  install_packages curl ca-certificates jq wireguard-tools iproute2 tar coreutils
   if [[ "$DRY_RUN" != "1" ]]; then
     install_binaries
-    ok "Client ready: $(dvpn-client --help | head -1)"
+    ok "Client ready: $(dvpn-client --help | head -1 || true)"
   else
     log "[dry-run] would install client binaries"
   fi
@@ -553,10 +560,10 @@ setup_validator() {
     (cd "$tmp" && printf '%s\n' "$checksum_line" | sha256sum -c -) || die "checksum mismatch for ${asset}"
     tar -xzf "${tmp}/${asset}" -C "$tmp"
     local bin
-    bin="$(find "$tmp" -type f -name avalanche | head -1)"
+    bin="$(find "$tmp" -type f -name avalanche -print -quit)"
     [[ -n "$bin" ]] || die "avalanche binary not found in ${asset}"
     install -m 0755 "$bin" /usr/local/bin/avalanche
-    ok "Installed $(/usr/local/bin/avalanche --version 2>/dev/null | head -1)"
+    ok "Installed $(/usr/local/bin/avalanche --version 2>/dev/null | head -1 || true)"
     rm -rf "$tmp"
   fi
   cat <<EOF
