@@ -11,6 +11,7 @@
     "istanbulBlock": 0,
     "muirGlacierBlock": 0,
     "subnetEVMTimestamp": 0,
+    "durangoTimestamp": 1607144400,
     "feeConfig": {
       "gasLimit": 15000000,
       "targetBlockRate": 2,
@@ -22,7 +23,7 @@
       "blockGasCostStep": 200000
     },
     "warpConfig": {
-      "blockTimestamp": 0,
+      "blockTimestamp": 1607144400,
       "quorumNumerator": 67,
       "requirePrimaryNetworkSigners": true
     }

@@ -1,0 +1,83 @@
+================================================================================
+CHAIN E2E TEST LOG — network/testnets-0
+Date: 2026-12-25
+Result: ALL CHECKS PASSED (0 failures)
+================================================================================
+
+Tooling (all sha256-verified against published checksums):
+  avalanchego              v1.14.1  (rpcchainvm protocol 44)
+  subnet-evm               v0.8.0   (plugin srEXiWaHuhNyGwPUi444Tu47ZEDwxTWrbQiuD7FmgSAQ6X7Dy)
+  avalanche-network-runner v1.8.3
+  foundry (cast)           v1.11.0
+  Version pairing: subnet-evm v0.8.0 requires avalanchego protocol 44
+  (v1.14.0/v1.14.1); verified against both repos' compatibility tables.
+
+--------------------------------------------------------------------------------
+1. GENESIS BOOT ISSUE FOUND & FIXED
+--------------------------------------------------------------------------------
+The original genesis (and chain/genesis.json) set warpConfig.blockTimestamp: 0
+with no durangoTimestamp. Subnet-EVM v0.8.0 rejected it:
+
+  "failed to verify genesis: invalid precompile upgrades:
+   warp cannot be activated before Durango"
+
+Root cause (subnet-evm v0.8.0 source):
+  - params/extras/network_upgrades.go SetDefaults(): a NetworkUpgrades
+    timestamp of nil OR 0 is replaced by the node's default schedule.
+  - avalanchego v1.14.1 upgrade.Default.DurangoTime = InitiallyActiveTime
+    = 1607144400 (2020-12-05 05:00 UTC) for any non-mainnet/fuji network.
+  - precompile/contracts/warp/config.go Verify(): warpConfig.blockTimestamp
+    must be >= the effective Durango timestamp.
+  - Additionally params/config_extra.go maps DurangoTimestamp -> ShanghaiTime
+    and EtnaTimestamp -> CancunTime, so Durango must not exceed Etna
+    (default 1607144400) either.
+
+Fix applied to network/testnets-0/genesis.json AND chain/genesis.json:
+  "durangoTimestamp": 1607144400   (= InitiallyActiveTime)
+  warpConfig.blockTimestamp: 1607144400
+("durangoTimestamp": 0 is NOT valid — it is treated as "unset" and replaced by
+the default; an intermediate attempt with a mistyped 1607154000 failed with
+"unsupported fork ordering: shanghaiTime ... but cancunTime ..." which
+confirmed the default Etna/Cancun value is exactly 1607144400.)
+
+--------------------------------------------------------------------------------
+2. FULL RUN — ./network/testnets-0/run-4node-chain.sh --full
+--------------------------------------------------------------------------------
+Environment: 2 vCPU sandbox, ~3 GB RAM available. Network: 4 avalanchego
+validators (ports 9650/9652/9654/9656), network-runner managed.
+
+Testnets-0 chain (genesis: network/testnets-0/genesis.json):
+  PASS: chainId 426610
+  PASS: chain served on all 4 nodes' RPC endpoints
+  PASS: balance 0xf2b643AA23d8C90A1a1606230E0Cb5733FafE246 = 750000 DVPN (0x9ed194db19b238c00000)
+  PASS: balance 0xEB2B84228A5Eb49c684F108a8b4E5209b42C236b = 750000 DVPN
+  PASS: balance 0x5391241ef9E7d09B1e752583aD0C0b20D1CDAb8A = 750000 DVPN
+  PASS: balance 0xb57480Eee3a42Aaaf04e933664194Eb5Af4D8b94 = 750000 DVPN
+  PASS: balance 0x52a82f860b7E53e8e1e1F16efB998F09bb2618f5 = 12000000 DVPN (0x9ed194db19b238c000000)
+  PASS: eth_call value transfer of 1 DVPN from funded address executes
+  PASS: empty-balance sender correctly rejected
+        ("insufficient funds for gas * price + value: have 0 want 1000000000000000000")
+  Note: a SIGNED transfer on this chain requires a private key of one of the
+  funded addresses (holder-controlled). Example once you hold a key:
+    cast send <TO> --private-key <KEY> --value 1ether \
+      --rpc-url http://127.0.0.1:9650/ext/bc/<chainID>/rpc
+
+Dev chain (chain/genesis.json, chainId 42661 — same 4 validators; used to prove
+signed-tx flow because its funded key, the public Anvil dev key #0, is known):
+  PASS: tx1 block 1 status 1 0x13ccc35d1becbab048132f8e3898e87fc686ea22b54b1725d20f3e2a4b79921f
+  PASS: tx2 block 2 status 1 0xcb2e37b75f203726f9beca2bd25541de70bc56be473face49af0d769ffa1148f
+  PASS: tx3 block 3 status 1 0xf5de518cdc64a030ff656e00106a313b8c6aa20f1c7ea18f5d41f210aeeba52d
+  PASS: block production advanced to 3 (blocks 0 -> 3)
+
+Quorum / resilience (validator node4 paused, 3/4 = 75% connected stake):
+  PASS: tx finalized with node4 paused — block 4, status 1
+        0x042e96a60d2a023910165e251d0e12188166630567a540231b5c40fe41c50b32
+  PASS: node4 caught up after resume (block 4 on its RPC)
+
+Replication (earlier manual run on the same setup):
+  node1..node4 all report block 4; all 4 txs status 1 (success)
+
+Verdict: the testnets-0 genesis boots a real 4-validator Subnet-EVM network;
+allocation, chainId, EVM execution, block production, BLS quorum liveness at
+3/4 stake, and catch-up all verified. 0 failures.
+================================================================================

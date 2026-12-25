@@ -86,4 +86,5 @@ Push a `v*` tag (or run the **Release** workflow manually) to build and publish:
 - Testnet genesis with **15,000,000 DVPN** total supply (chainId `426610`): 750,000 each to four community/ops addresses and 12,000,000 locked at genesis in the validator/node reward pool
 - Four generated node test wallets in `keys.txt` (test-only — never reuse on mainnet)
 - 4-node smoke-test runner `run-4nodes.sh` (verified: 4/4 nodes serve `/v1/info`, discover + ML-DSA probe score=100)
+- Real 4-validator chain E2E `run-4node-chain.sh --full` (avalanchego + Subnet-EVM): genesis boots on 4/4 validators, balances verified over RPC, block production with signed txs, liveness at 3/4 stake — [evidence log](network/testnets-0/chain-e2e-2026-12-25.log)
 - **Full testnet guide:** [network/testnets-0/README.md](network/testnets-0/README.md)

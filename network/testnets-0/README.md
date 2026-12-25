@@ -19,6 +19,13 @@ its own allocation.
 
 - chainId: **426610** (`42661 + 9`, deliberately distinct from the local Anvil
   default `42661` used in the repo docs).
+- Network upgrade timestamps: `subnetEVMTimestamp: 0` and
+  `durangoTimestamp: 1607144400` (= avalanchego `InitiallyActiveTime`,
+  2020-12-05 05:00 UTC) with `warpConfig.blockTimestamp: 1607144400`.
+  Subnet-EVM ≥ v0.6 treats `durangoTimestamp` of `nil`/`0` as *unset* and
+  substitutes the node default (1607144400), which makes a warp activation at
+  `0` invalid ("warp cannot be activated before Durango") — hence the explicit
+  values. Keep any future warp re-configuration at or after this timestamp.
 - The `0x…dEaD` zero-balance entry is kept from `chain/genesis.json` for
   Subnet-EVM compatibility.
 - **Locked reward pool:** the 12,000,000 DVPN at `0x52a8…18f5` is *locked at
@@ -61,3 +68,43 @@ generated with `cast wallet new` (Foundry).
 real assets must never be funded to those addresses. Treat the file as a secret:
 it is chmod `600`, and it must never be committed to the repo with production
 keys (the `.gitignore` already excludes `*cred*.txt`-style patterns).
+
+## Local 4-node chain E2E test (avalanchego + Subnet-EVM)
+
+`run-4node-chain.sh` boots a real 4-validator Avalanche network with
+avalanchego + the Subnet-EVM plugin, creates the testnets-0 chain from this
+folder's `genesis.json`, and verifies it over RPC:
+
+```bash
+# core verification (chainId, every funded balance, eth_call + negative test)
+./network/testnets-0/run-4node-chain.sh
+
+# full: + dev chain from chain/genesis.json, real signed transfers,
+#       pause-one-validator quorum test and catch-up
+./network/testnets-0/run-4node-chain.sh --full
+
+# teardown
+./network/testnets-0/run-4node-chain.sh stop
+```
+
+Requirements: `avalanchego`, the Subnet-EVM plugin (named
+`srEXiWaHuhNyGwPUi444Tu47ZEDwxTWrbQiuD7FmgSAQ6X7Dy` in its plugin dir),
+`avalanche-network-runner`, `cast` and `jq` — overridable via `AVALANCHEGO_BIN`,
+`PLUGIN_DIR`, `RUNNER_BIN`, `CAST_BIN`, `DATA_DIR` (see the script header for
+the tested version pairing: avalanchego v1.14.1 / subnet-evm v0.8.0 /
+network-runner v1.8.3).
+
+Verified 2026-12-25 (full run, 0 failures — evidence in
+[chain-e2e-2026-12-25.log](chain-e2e-2026-12-25.log)): chain boots on 4/4
+validators, chainId 426610, all five balances exact, EVM value-transfer
+execution (and correct rejection of unfunded senders), block production
+advancing with signed transactions, tx finalization with one validator paused
+(3/4 stake), and paused-validator catch-up on resume.
+
+A signed transfer **on the testnets-0 chain itself** requires one of the funded
+private keys (holder-controlled; none are in this repo). Once you hold one:
+
+```bash
+cast send <TO> --private-key <KEY> --value 1ether \
+  --rpc-url http://127.0.0.1:9650/ext/bc/<chainID>/rpc
+```
